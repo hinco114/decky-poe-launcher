@@ -10,6 +10,7 @@ import {
 } from "../game/frame-generation";
 
 const mocks = vi.hoisted(() => ({
+  lstat: vi.fn(async (): Promise<{isFile(): boolean; size: number}> => { throw Object.assign(new Error("missing"), {code:"ENOENT"}); }),
   stat: vi.fn(),
   mkdir: vi.fn(),
   writeFile: vi.fn(),
@@ -46,7 +47,7 @@ describe("game launch working directory", () => {
   const client = "C:\\Game\\PathOfExile_KG.exe";
   const lsfg = { ...DEFAULT_CONFIG, frameGenerationMode: "lsfg" as const };
 
-  it.each(["mako", "lsfg"] as const)("delegates %s to Decky without writing profiles", async frameGenerationMode => {
+  it.each(["mako", "lsfg"] as const)("delegates %s to Decky without inventing missing plugin config files", async frameGenerationMode => {
     vi.stubEnv("SteamGameId", String((3000000000n << 32n) | 0x02000000n));
     vi.stubEnv("SteamAppId", "0");
     for (const activeGame of ["POE1","POE2"] as const) {
@@ -60,6 +61,9 @@ describe("game launch working directory", () => {
     }
     expect(mocks.writeFile).toHaveBeenCalledTimes(2);
     expect(mocks.readFile).not.toHaveBeenCalled();
+    expect(mocks.lstat).toHaveBeenCalledWith(expect.stringContaining(
+      frameGenerationMode === "mako" ? "mako-render" : "lsfg-vk",
+    ));
   });
   const bash = process.platform === "win32" ? "C:/Program Files/Git/bin/bash.exe" : "/bin/bash";
   it.skipIf(!existsSync(bash))("passes game arguments unchanged through each wrapper and bypasses both when off", async () => {
@@ -294,4 +298,37 @@ describe("game launch working directory", () => {
       ).toBe(true);
     },
   );
+});
+it("passes a renamed MAKO profile only to its own shortcut when executable names overlap", async () => {
+  vi.stubEnv("SteamGameId", undefined);
+  vi.stubEnv("SteamAppId", "-1565788822");
+  const existing = {
+    "conf.toml":
+      'version=2\n[[profile]]\nname="mako"\n[[profile]]\nname="old"\nactive_in="PathOfExile_KG.exe"\n[[profile]]\nname="New Deck"\nactive_in="PathOfExile_KG.exe"\n',
+    "profile-metadata.json": JSON.stringify({
+      version: 1,
+      profiles: {
+        old: { steam_app_id: "123" },
+        "New Deck": { steam_app_id: "2729178474" },
+      },
+    }),
+  };
+  const file = { isFile: () => true, size: 360 };
+  mocks.lstat.mockResolvedValueOnce(file).mockResolvedValueOnce(file);
+  mocks.readFile
+    .mockResolvedValueOnce(Buffer.from(existing["conf.toml"]))
+    .mockResolvedValueOnce(Buffer.from(existing["profile-metadata.json"]));
+  for (const mode of ["mako", "off"] as const) {
+    await prepareFrameGeneration(
+      { ...DEFAULT_CONFIG, frameGenerationMode: mode },
+      "C:\\Game\\PathOfExile_KG.exe",
+    );
+    const script = String(mocks.writeFile.mock.lastCall?.[1]);
+    if (mode === "mako") {
+      expect(script).toContain("export SteamAppId='2729178474'");
+      expect(script).toContain("export MAKO_PROFILE='New Deck'");
+    } else expect(script).not.toContain("export MAKO_PROFILE=");
+  }
+  expect(mocks.lstat).toHaveBeenCalledTimes(2);
+  expect(mocks.writeFile).toHaveBeenCalledTimes(2);
 });

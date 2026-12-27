@@ -71,3 +71,13 @@ describe("frame generation engine selection", () => {
     expect(env.VKD3D_SWAPCHAIN_LATENCY_FRAMES).toBe("3");
   });
 });
+it("uses the unsigned shortcut ID when Steam exposes only a signed 32-bit app ID", () => {
+  const config = { ...DEFAULT_CONFIG, frameGenerationMode: "lsfg" as const };
+  for (const key of ["SteamAppId", "STEAM_COMPAT_APP_ID"]) {
+    const env = createFrameGenerationEnvironment(
+      { [key]: "-1565788822" },
+      config,
+    );
+    expect(env.SteamAppId).toBe("2729178474");
+  }
+});

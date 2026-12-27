@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { app } from "electron";
 
 import { fsrLiteOverrides } from "./fsr-lite";
+import { ensurePluginProfile } from "./plugin-profile";
 import { storageSuffix } from "./script-log";
 import { getFrameGenerationMode } from "../../shared/frame-generation";
 import { isWineEnvironment } from "../utils/wine";
@@ -33,16 +34,23 @@ function shortcutId(env: NodeJS.ProcessEnv) {
     if ((value & 0xffffffffn) === 0x02000000n && app >= 0x80000000n && app <= 0xffffffffn)
       return String(app);
   }
-  return [env.SteamAppId, env.STEAM_COMPAT_APP_ID].find(id =>
-    id && /^[1-9]\d{0,9}$/.test(id) && Number(id) <= 0xffffffff);
+  for (const raw of [env.SteamAppId, env.STEAM_COMPAT_APP_ID]) {
+    if (!raw || !/^-?[1-9]\d{0,9}$/.test(raw)) continue;
+    const value = Number(raw);
+    if (value >= -0x80000000 && value <= 0xffffffff) return String(value >>> 0);
+  }
 }
 
-async function pluginCommand(mode: Exclude<Engine, "off">) {
+function pluginHome() {
   const base = process.env.POE_LAUNCHER_BASE ?? "";
   const linuxHome = process.env.HOME?.startsWith("/") ? process.env.HOME :
     base.startsWith("/") && base.endsWith("/Applications/POE2-Launcher")
       ? path.posix.dirname(path.posix.dirname(base)) : "";
-  const home = linuxHome && "Z:" + linuxHome;
+  return linuxHome && "Z:" + linuxHome;
+}
+
+async function pluginCommand(mode: Exclude<Engine, "off">) {
+  const home = pluginHome();
   const names = mode === "mako" ? [".local/bin/mako-run", ".local/bin/mako-launch"] : [".lsfg"];
   if (home) {
     for (const name of names) {
@@ -166,6 +174,17 @@ export async function prepareUnixHelper(
   }
   const workingDirectory = hostFile(gameDirectory, prefix);
   const plugin = mode === "off" ? undefined : await pluginCommand(mode);
+  const id = shortcutId(env);
+  const home = pluginHome();
+  let disambiguatedProfile: string | undefined;
+  if (mode !== "off" && id && home) {
+    const dir = path.win32.join(home, ".config", mode === "mako" ? "mako-render" : "lsfg-vk");
+    try {
+      disambiguatedProfile = await ensurePluginProfile(dir, mode, id);
+    } catch {
+      console.warn("[FrameGeneration] Could not prepare " + mode + " profile; keeping plugin settings");
+    }
+  }
   const exports = Object.entries(env)
     .filter(
       ([key]) =>
@@ -192,6 +211,9 @@ export async function prepareUnixHelper(
     '  unset -v "$key"',
     "done",
     ...exports,
+    ...(mode === "mako" && disambiguatedProfile && !/[\r\n\0]/.test(disambiguatedProfile)
+      ? [`export MAKO_PROFILE='${disambiguatedProfile.replace(/'/g, "'\\''")}'`]
+      : []),
     ...(plugin ? [
       `plugin='${plugin.replace(/'/g, "'\\''")}'`,
       '[[ -x "$plugin" ]] || { echo "Frame generation wrapper unavailable" >&2; exit 126; }',

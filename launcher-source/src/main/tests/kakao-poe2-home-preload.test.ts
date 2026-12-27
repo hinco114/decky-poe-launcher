@@ -35,7 +35,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-async function loadPage(game = "POE2", page?: string, trigger = "GAME_START_" + game, approval = false) {
+async function loadPage(game = "POE2", page?: string, trigger = "GAME_START_" + game, approval: boolean | Promise<boolean> = false) {
   jsdom.reconfigure({
     url: page ?? (
       game === "POE1"
@@ -282,6 +282,67 @@ describe("login page visibility and cleanup", () => {
     document.body.innerHTML = controls;
     await vi.advanceTimersByTimeAsync(10001);
     expect(disconnect).toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(["POE1", "POE2"])("keeps %s PC consent in front beyond both reveal deadlines", async game => {
+    let answer!: (value: boolean) => void;
+    const pending = new Promise<boolean>(resolve => { answer = resolve; });
+    await loadPage(game, verification, "GAME_START_" + game, pending);
+    await vi.advanceTimersByTimeAsync(1500);
+    document.body.innerHTML = '<div class="section--device-save"><button class="btn-confirm">OK</button></div>';
+    const click = vi.fn();
+    document.querySelector("button")!.addEventListener("click", click);
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(ipcRenderer.send).not.toHaveBeenCalledWith("window-visibility-request", true);
+    expect(click).not.toHaveBeenCalled();
+    answer(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(click).toHaveBeenCalledTimes(1);
+    expect(ipcRenderer.send).not.toHaveBeenCalledWith("window-visibility-request", true);
+    document.body.innerHTML = '<input type="tel">';
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ipcRenderer.send).toHaveBeenCalledWith("window-visibility-request", true);
+    await vi.advanceTimersByTimeAsync(11000);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([true, false])("only closes an install guide covering manual verification (%s)", async interactive => {
+    document.body.innerHTML = '<div class="section--device-save"><button class="btn-confirm">확인</button></div>';
+    await loadPage("POE2", verification, "GAME_START_POE2", true);
+    await vi.advanceTimersByTimeAsync(1);
+    document.body.innerHTML = (interactive ? '<input type="tel">' : '') +
+      '<div id="starterInstallGuideLayer"><button class="popup__link--confirm">설치</button>' +
+      '<div class="layer_foot"><a href="#" class="btn_close">닫기</a></div></div>';
+    const close = vi.fn((event: Event) => event.preventDefault());
+    const install = vi.fn();
+    document.querySelector("a")!.addEventListener("click", close);
+    document.querySelector("button")!.addEventListener("click", install);
+    await vi.advanceTimersByTimeAsync(1);
+    document.body.append(document.createElement("span"));
+    await vi.advanceTimersByTimeAsync(11000);
+    expect(close).toHaveBeenCalledTimes(interactive ? 1 : 0);
+    expect(install).not.toHaveBeenCalled();
+    expect(ipcRenderer.send).toHaveBeenCalledWith("window-visibility-request", true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(["cancel", "replace", "navigate", "timeout"])("handles late PC consent with %s", async reason => {
+    let answer!: (value: boolean) => void;
+    const pending = new Promise<boolean>(resolve => { answer = resolve; });
+    document.body.innerHTML = '<div class="section--device-save"><button class="btn-confirm">확인</button></div>';
+    const click = vi.fn();
+    document.querySelector("button")!.addEventListener("click", click);
+    await loadPage("POE2", verification, "GAME_START_POE2", pending);
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(ipcRenderer.send).not.toHaveBeenCalledWith("window-visibility-request", true);
+    if (reason === "replace") document.body.innerHTML = '<input type="tel">';
+    if (reason === "navigate") jsdom.reconfigure({url: verification + "/other"});
+    answer(reason !== "cancel");
+    await vi.advanceTimersByTimeAsync(11000);
+    expect(click).toHaveBeenCalledTimes(reason === "timeout" ? 1 : 0);
+    if (reason === "navigate") expect(ipcRenderer.send).not.toHaveBeenCalledWith("window-visibility-request", true);
+    else expect(ipcRenderer.send).toHaveBeenCalledWith("window-visibility-request", true);
     expect(vi.getTimerCount()).toBe(0);
   });
 

@@ -972,53 +972,75 @@ const SecurityCenterHandler: PageHandler = {
     // A re-render can replace the button itself. Keep observing for user
     // prompts without repeating the page's confirmation on a new element.
     let clickedPcInfo = false;
-    let awaitingPC = false;
-    let manualPC = false;
-    const verificationPage = location.href;
     let clickedPopup = false;
-    const clickVisible = (selector: string, description: string) => {
-      for (const button of document.querySelectorAll<HTMLElement>(selector)) {
-        if (button.closest(disabledControl) || !isVisibleElement(button)) continue;
-        if (safeClick(button, description)) return true;
-      }
-      return false;
+    let dismissedGuide = false;
+    const verificationPage = location.href;
+    const usable = (el: HTMLElement) =>
+      !el.closest(disabledControl) && isVisibleElement(el);
+    const findButton = (selector: string) =>
+      Array.from(document.querySelectorAll<HTMLElement>(selector)).find(usable);
+    const pcButton = () =>
+      findButton(SELECTORS.SECURITY.PC_INFO_BTN_ATTR) ??
+      findButton(".section--device-save " + SELECTORS.SECURITY.BTN_DESIGNATED_CONFIRM);
+    const guide = () => {
+      const layer = document.getElementById("starterInstallGuideLayer");
+      return layer && isVisibleElement(layer) ? layer : null;
     };
-
-    observeAndInteract(
-      () => {
-        if (location.href !== verificationPage) { clearDelayedReveal(); show(true); return true; }
-        const state = getSecurityCenterVisibilityState(document);
-        if (state === "user-required") {
+    const observePage = () => observeAndInteract(
+      (observer) => {
+        if (location.href !== verificationPage) {
+          observer?.disconnect();
           clearDelayedReveal();
+          show(true);
+          return true;
+        }
+        const state = getSecurityCenterVisibilityState(document);
+        const installer = guide();
+        if (state === "user-required" || installer) {
+          clearDelayedReveal();
+          // Only dismiss the site's own install overlay after it has already
+          // presented a separate manual verification step. Never accept it.
+          if (installer && clickedPcInfo && !dismissedGuide && state === "user-required" &&
+              !installer.querySelector("input, form, iframe")) {
+            const close = installer.querySelector<HTMLElement>('.layer_foot a.btn_close[href="#"]');
+            if (close && usable(close) && close.textContent?.trim() === "닫기") {
+              dismissedGuide = true;
+              safeClick(close, "Close stale starter guide");
+            }
+          }
           show(true);
           return false;
         }
 
         const progress = state === "auto-progress";
-        if (manualPC) {
-          clearDelayedReveal();
-          show(true);
-          return false;
-        }
-        if (progress && !clickedPcInfo && !clickedPopup) {
-          const selector = SELECTORS.SECURITY.PC_INFO_BTN_ATTR + ", " + SELECTORS.SECURITY.BTN_DESIGNATED_CONFIRM;
-          const button = Array.from(document.querySelectorAll<HTMLElement>(selector))
-            .find(el => !el.closest(disabledControl) && isVisibleElement(el));
+        if (progress && !clickedPcInfo) {
+          const button = pcButton();
           if (button) {
+            // The native dialog owns focus. End this observation cycle so
+            // neither the 8s fallback nor the 10s deadline can steal it.
+            observer?.disconnect();
+            clearDelayedReveal();
+            show(false);
             clickedPcInfo = true;
-            awaitingPC = true;
-            const reveal = () => { manualPC = true; show(true); };
             void ipcRenderer.invoke("kakao:prepare-pc-verification").then(approved => {
-              awaitingPC = false;
-              if (approved !== true || location.href !== verificationPage || !button.isConnected ||
+              if (location.href !== verificationPage) return;
+              if (approved !== true || guide() ||
                   getSecurityCenterVisibilityState(document) !== "auto-progress" ||
-                  button.closest(disabledControl) || !isVisibleElement(button) ||
-                  !safeClick(button, "PC Info Button")) reveal();
-            }).catch(reveal);
+                  !button.isConnected || pcButton() !== button ||
+                  !safeClick(button, "PC Info Button")) {
+                show(true);
+                return;
+              }
+              // Start a fresh observation budget after consent, even when
+              // the user left the native prompt open for several minutes.
+              if (location.href === verificationPage) observePage();
+            }).catch(() => { if (location.href === verificationPage) show(true); });
+            return true;
           }
         }
-        if (!clickedPopup && !awaitingPC && !(progress && clickedPcInfo)) {
-          clickedPopup = clickVisible(SELECTORS.SECURITY.BTN_POPUP_CONFIRM, "Generic Popup Confirm");
+        if (!clickedPopup && !clickedPcInfo && !progress) {
+          const button = findButton(SELECTORS.SECURITY.BTN_POPUP_CONFIRM);
+          if (button) clickedPopup = safeClick(button, "Generic Popup Confirm");
         }
         if (progress || clickedPopup) {
           clearDelayedReveal();
@@ -1033,13 +1055,12 @@ const SecurityCenterHandler: PageHandler = {
       },
       10000,
       () => {
-        // There is no main-process timeout on this page. Never leave it
-        // inaccessible after our last chance to detect a prompt.
         clearDelayedReveal();
         show(true);
       },
       { attributeFilter: [...buttonObserver.attributeFilter, "class", "style"] },
     );
+    observePage();
   },
 };
 

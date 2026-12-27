@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "version": "1.4.2-sd.45",
-  "build": 29,
-  "sha256": "9390fbed1f7dd6faf062250b978a90b3fe041e727b2b372092e8e93eb1a86802",
-  "size": 349021854,
+  "version": "1.4.2-sd.46",
+  "build": 30,
+  "sha256": "2cfc34b10caa281f4c45f09bf05a1bd4bb2d2f0aa751985c73d27f2ab93d5c5d",
+  "size": 349029494,
   "url": "https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.12/POE-Launcher-runtime-v0.1.12.zip"
 }
