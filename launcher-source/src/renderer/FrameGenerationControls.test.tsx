@@ -334,21 +334,11 @@ it("restores the saved detection mode on IPC rejection and allows retry", async 
   expect(setConfig).toHaveBeenCalledTimes(2);
 });
 
-it("blocks overlapping gamepad and touch edits until the multiplier save finishes", async () => {
+it("delegates multiplier settings to Decky", async () => {
   await mount();
   await openPerformance();
-  const multiplier = (value: string) => document.querySelector<HTMLInputElement>(
-    `input[name="lsfgMultiplier"][value="${value}"]`,
-  )!;
-  let finish!: () => void;
-  setConfig.mockImplementationOnce(() => new Promise<void>((done) => { finish = done; }));
-  await click(multiplier("3"));
-  await click(multiplier("4"));
-  expect(setConfig).toHaveBeenCalledExactlyOnceWith("lsfgMultiplier", "3");
-  await act(async () => finish());
-  expect(multiplier("3").checked).toBe(true);
-  await click(multiplier("4"));
-  expect(multiplier("4").checked).toBe(true);
+  expect(document.querySelector('input[name="lsfgMultiplier"]')).toBeNull();
+  expect(document.body.textContent).toContain("POE2 Launcher 프로필");
 });
 
 it("does not undo a saved mode if only its optional warning lookup fails", async () => {
@@ -1257,6 +1247,8 @@ it("does not promise a renderer change for GGG", async () => {
   );
   expect(play().disabled).toBe(true);
   expect(engine("MAKO").title).not.toContain("DirectX");
+  expect(engine("MAKO").title).toContain("GGG 직접 실행");
+  expect(engine("LSFG").title).toContain("GGG 직접 실행");
   await click(engine("MAKO"));
   expect(engine("MAKO").textContent).toContain("ON");
 });

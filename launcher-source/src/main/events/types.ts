@@ -430,6 +430,7 @@ export interface AppContext {
   // but typed properly to avoid 'any' lint warnings.
   processWatcher?: IProcessWatcher;
   releaseLaunchWindows?: (game: string) => void;
+  onClientReady?: (pid: number) => void;
   gameUi?: {
     onRunningChange: (running: boolean) => void;
     release: () => void;

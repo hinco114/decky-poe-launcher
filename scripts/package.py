@@ -13,7 +13,10 @@ else:
     from launcher_layout import LAUNCHER, page_aligned_launcher
 
 ROOT = Path(__file__).resolve().parents[1]
-FEATURES = ['LSFG-VK / MAKO mutually exclusive', 'FSR 4.1.2 INT8 Lite + OptiScaler 0.9.5',
+FEATURES = ['Electron exit and automatic return during gameplay',
+            'Steam-selected Proton for launcher and game',
+            'Use Decky frame generation profiles',
+            'LSFG-VK / MAKO mutually exclusive', 'FSR 4.1.2 INT8 Lite + OptiScaler 0.9.5',
                         'FSR Lite selects DirectX 12 before game launch', 'Patch isolation and storage checks',
                         'Consent-based diagnostic reports', 'Reduced in-game CPU polling',
                         'Game-specific installer selection', 'Kakao MAKO DirectX 12 for POE1 and POE2',

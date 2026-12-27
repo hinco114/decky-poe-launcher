@@ -707,7 +707,7 @@ export async function collectReport(
   const mode =
     config.frameGenerationMode === "mako"
       ? "MAKO"
-      : config.frameGenerationMode === "lsfg"
+      : config.frameGenerationMode === "lsfg" || (!config.frameGenerationMode && config.lsfgEnabled === true)
         ? "LSFG-VK"
         : "OFF";
   const empty = { text: "", label: "경로 미확인" };
@@ -897,4 +897,36 @@ export async function deliver(
     // Leave the masked preview available for manual copying on failure.
   }
   return "전송을 확인하지 못했습니다. 보고서를 복사할 수 있습니다.";
+}
+
+export function saveLauncherSummaries() {
+  const entries = getLogHistory();
+  return [...histories.values()].sort((a,b) => Number(a === activeHistory) - Number(b === activeHistory)).map(run => ({
+    key: run.key, exit: run.exit,
+    saved: historySummary(entries, run.key.split("/")[0], run),
+  }));
+}
+
+export function validateLauncherSummaries(rows: ReturnType<typeof saveLauncherSummaries>) {
+  const keys = new Set<string>();
+  for (const { key, saved, exit } of rows) {
+    if (typeof key !== "string" || !/^POE[12]\/(Kakao|GGG)$/.test(key) || keys.has(key) ||
+        (exit !== undefined && !Number.isInteger(exit)) ||
+        !Number.isSafeInteger(saved.errors) || saved.errors < 0 ||
+        typeof saved.hasPreparationDetail !== "boolean" ||
+        typeof saved.preparation !== "string" || typeof saved.text !== "string" ||
+        (saved.handoff !== undefined && typeof saved.handoff !== "string") ||
+        !Array.isArray(saved.priority) || saved.priority.some(line => typeof line !== "string"))
+      throw Error("Invalid history");
+    keys.add(key);
+  }
+}
+
+export function resumeLauncherSummaries(rows: ReturnType<typeof saveLauncherSummaries>) {
+  for (const { key, saved, exit } of rows) {
+    activeHistory = { key, saved, exit };
+    histories.set(key, activeHistory);
+  }
+  if (!rows.length) activeHistory = undefined;
+  launchRevision++;
 }

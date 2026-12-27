@@ -300,3 +300,22 @@ it.each(["playing", "stopped", "shown"])("rechecks a late popup close only after
   await nextTurn();
   expect(win.destroy).toHaveBeenCalledTimes(state === "playing" ? 1 : 0);
 });
+
+it("releases every shared patch waiter on close, ready or timeout", async () => {
+  vi.useFakeTimers();
+  try {
+    const { ui } = session();
+    for (let round = 0; round < 60; round++) {
+      const requests = [ui.ensurePatchWindow(), ui.ensurePatchWindow()];
+      expect(vi.getTimerCount()).toBe(1);
+      if (round % 3 === 0) ui.onClosed();
+      else if (round % 3 === 1) ui.onPatchReady();
+      else vi.advanceTimersByTime(10000);
+      await Promise.all(requests);
+      ui.onClosed();
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});

@@ -27,8 +27,8 @@ export async function loadLauncherPage(
   }
 }
 
-// Own only the window hidden by the game. The Electron app, login session and
-// existing process watcher stay alive until the last game's stop grace expires.
+// Own only the window hidden by the game. This also remains the fallback
+// when Steam's helper cannot take ownership of the running client.
 export class GameUi {
   private hidden = false;
   private playing = false;

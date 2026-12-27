@@ -19,7 +19,7 @@ GAMEPAD_WRAPPER = """if [ -f "$base/launcher/resources/gamepad_bridge.py" ] && p
   export POE_GAMEPAD_STATE="$pad_dir/state.json"
   python3 "$base/launcher/resources/gamepad_bridge.py" "$POE_GAMEPAD_STATE" &
   pad_pid=$!
-  trap 'kill "$pad_pid" 2>/dev/null || true; wait "$pad_pid" 2>/dev/null || true; rm -f -- "$POE_GAMEPAD_STATE" "$pad_dir/state.tmp"; rmdir -- "$pad_dir"' EXIT
+  trap 'kill "$pad_pid" 2>/dev/null || true; wait "$pad_pid" 2>/dev/null || true; rm -f -- "$POE_GAMEPAD_STATE" "$POE_GAMEPAD_STATE.paused" "$pad_dir/state.tmp"; rmdir -- "$pad_dir"' EXIT
 fi
 """
 # This updater also runs standalone in the portable app, without manager.py.
@@ -254,6 +254,10 @@ class LauncherUpdater:
         updated = script.replace(old_command, new_command, 1)
         if 'POE_GAMEPAD_STATE' not in script:
             updated = updated.replace(marker, GAMEPAD_WRAPPER + marker)
+        else:
+            # Upgrade only the exact generated controller block, preserving custom traps.
+            previous = GAMEPAD_WRAPPER.replace(' "$POE_GAMEPAD_STATE.paused"', '')
+            updated = updated.replace(previous, GAMEPAD_WRAPPER, 1)
         # Only rewrite the generated launcher line, never another use of Proton.
         start = marker + '  launcher_status=0\n'
         launch = ' --verb=run -- "$POE_PROTON_PATH" run '

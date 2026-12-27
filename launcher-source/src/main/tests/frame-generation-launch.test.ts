@@ -1,8 +1,11 @@
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DEFAULT_CONFIG } from "../../shared/config";
 import {
-  makoTargetFps,
   prepareFrameGeneration,
 } from "../game/frame-generation";
 
@@ -13,11 +16,7 @@ const mocks = vi.hoisted(() => ({
   rename: vi.fn(),
   rm: vi.fn(async () => {}),
   userData: vi.fn(() => "C:\\users\\steamuser\\AppData\\Roaming\\POE2 Unofficial Launcher"),
-  readFile: vi.fn(async (file: unknown): Promise<string> => {
-    if (String(file).endsWith("sys_vendor")) return "Valve\n";
-    if (String(file).endsWith("product_name")) return "Galileo\n";
-    return "version = 2\n[global]\nallow_fp16 = true\n";
-  }),
+  readFile: vi.fn(),
 }));
 vi.mock("node:fs/promises", () => ({ ...mocks, default: mocks }));
 vi.mock("electron", () => ({
@@ -26,12 +25,9 @@ vi.mock("electron", () => ({
   },
 }));
 vi.mock("../utils/wine", () => ({ isWineEnvironment: () => true }));
-vi.mock("../utils/lsfg-config", () => ({
-  findLinuxHomeZPath: () => "Z:\\home\\deck",
-}));
-
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.stubEnv("HOME", "/home/deck");
   mocks.stat.mockReset().mockResolvedValue({ isFile: () => true, size: 1024 });
   vi.stubEnv("STEAM_COMPAT_TOOL_PATHS", undefined);
   vi.stubEnv("DXVK_CONFIG", undefined);
@@ -50,28 +46,71 @@ describe("game launch working directory", () => {
   const client = "C:\\Game\\PathOfExile_KG.exe";
   const lsfg = { ...DEFAULT_CONFIG, frameGenerationMode: "lsfg" as const };
 
-  it("accepts a commented root TOML version but not a nested profile version", async () => {
-    mocks.readFile.mockResolvedValueOnce("version = 2 # LSFG-VK\r\n[global]\r\n");
-    await expect(prepareFrameGeneration(lsfg, client)).resolves.toBeDefined();
-    mocks.readFile.mockResolvedValueOnce("version = 1\n[[profile]]\nversion = 2\n");
-    await expect(prepareFrameGeneration(lsfg, client)).rejects.toThrow("version = 2");
+  it.each(["mako", "lsfg"] as const)("delegates %s to Decky without writing profiles", async frameGenerationMode => {
+    vi.stubEnv("SteamGameId", String((3000000000n << 32n) | 0x02000000n));
+    vi.stubEnv("SteamAppId", "0");
+    for (const activeGame of ["POE1","POE2"] as const) {
+      const run = await prepareFrameGeneration({ ...DEFAULT_CONFIG, activeGame, frameGenerationMode }, client);
+      expect(run.engine).toBe(frameGenerationMode);
+      const script = mocks.writeFile.mock.lastCall?.[1];
+      expect(script).toContain("export SteamAppId='3000000000'");
+      expect(script).toContain(frameGenerationMode === "mako" ? "plugin='/home/deck/.local/bin/mako-run'" : "plugin='/home/deck/.lsfg'");
+      expect(script).toContain('exec "$plugin" "${POE_PROTON_PATH:?}" run "$@"');
+      expect(script).not.toMatch(/toml|target_fps|multiplier|ANTI_LAG|SWAPCHAIN|DXVK_CONFIG/);
+    }
+    expect(mocks.writeFile).toHaveBeenCalledTimes(2);
+    expect(mocks.readFile).not.toHaveBeenCalled();
   });
-  it.each(["mako", "lsfg"] as const)("selects a distinct %s profile if the name was already used", async (frameGenerationMode) => {
-    const source = 'version = 2\n[[profile]]\nname = "POE Launcher Frame Generation"\nmultiplier = 4\n';
-    mocks.readFile.mockResolvedValueOnce(source);
-    const run = await prepareFrameGeneration({ ...DEFAULT_CONFIG, frameGenerationMode }, client);
-    const profile = run.env[frameGenerationMode === "lsfg" ? "LSFGVK_PROFILE" : "MAKO_PROFILE"];
-    expect(profile).not.toBe("POE Launcher Frame Generation");
-    expect(run.reportProfile).toContain('name = "' + profile + '"');
-    expect(mocks.writeFile.mock.calls[0][1]).toBe(source + "\n" + run.reportProfile + "\n");
+  const bash = process.platform === "win32" ? "C:/Program Files/Git/bin/bash.exe" : "/bin/bash";
+  it.skipIf(!existsSync(bash))("passes game arguments unchanged through each wrapper and bypasses both when off", async () => {
+    for (const frameGenerationMode of ["off", "mako", "lsfg"] as const) {
+      await prepareFrameGeneration({ ...lsfg, frameGenerationMode }, client);
+      const script = String(mocks.writeFile.mock.lastCall?.[1])
+        .replace("/steam/Proton 10.0/proton", "./mock proton")
+        .replace("/home/deck/.local/bin/mako-run", "./mako")
+        .replace("/home/deck/.lsfg", "./lsfg");
+      const setup = [
+        "set -e",
+        'printf "%s\\n" \'#!/bin/bash\' \'echo "$0"\' \'exec "$@"\' > mako',
+        'cp mako lsfg',
+        'printf "%s\\n" \'#!/bin/bash\' \'[[ -z $MAKO_OLD$LSFG_OLD$ENABLE_LSFGVK$LSFGVK_PROFILE$ENABLE_MAKO ]] || exit 88\' \'printf "%s\\n" "$@"\' > "mock proton"',
+        'chmod +x mako lsfg "mock proton"',
+        'cat > launch <<\\EOF',
+        script,
+        'EOF',
+        'export MAKO_OLD=1 LSFG_OLD=1 ENABLE_LSFGVK=1 LSFGVK_PROFILE=old ENABLE_MAKO=1',
+        'bash launch . "game file.exe" "a b&c"',
+      ].join("\n");
+      const cwd = mkdtempSync(join(tmpdir(), "poe-fg-"));
+      const result = (() => {
+        try {
+          return spawnSync(bash, ["-c", setup], { cwd, encoding: "utf8" });
+        } finally {
+          rmSync(cwd, { recursive: true, force: true });
+        }
+      })();
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout.trim().split(/\r?\n/)).toEqual([
+        ...(frameGenerationMode === "off" ? [] : [expect.stringMatching(new RegExp("/" + frameGenerationMode + "$"))]),
+        "run", "game file.exe", "a b&c",
+      ]);
+    }
   });
-  it("never changes the active profile if setup of the launch script fails", async () => {
-    mocks.writeFile.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("disk full"));
-    await expect(prepareFrameGeneration(lsfg, client)).rejects.toThrow("disk full");
-    expect(mocks.rename).not.toHaveBeenCalled();
-    expect(mocks.rm).toHaveBeenCalledWith(expect.stringContaining("lsfg.toml.tmp"), { force: true });
-    expect(mocks.rm).toHaveBeenCalledWith(expect.stringContaining("launch.sh.tmp"), { force: true });
-    await expect(prepareFrameGeneration(lsfg, client)).resolves.toBeDefined();
+
+  it("uses the LSFG implicit layer with the shortcut ID when no workaround wrapper exists", async () => {
+    vi.stubEnv("SteamGameId", String((4266719378n << 32n) | 0x02000000n));
+    mocks.stat.mockImplementation(async (file: string) => ({ isFile: () => file.endsWith("proton") || file.endsWith("liblsfg-vk-layer.so"), size: 1024 }));
+    const result = await prepareFrameGeneration(lsfg, client);
+    expect(result.env.DISABLE_LSFGVK).toBeUndefined();
+    const script = mocks.writeFile.mock.lastCall?.[1];
+    expect(script).toContain("export SteamAppId='4266719378'");
+    expect(script).not.toContain('plugin=');
+    expect(script).not.toContain('export DISABLE_LSFGVK=');
+  });
+  it("fails before writing when MAKO is unavailable", async () => {
+    mocks.stat.mockResolvedValueOnce({isFile:()=>true,size:1024}).mockRejectedValue(new Error("missing"));
+    await expect(prepareFrameGeneration({...lsfg,frameGenerationMode:"mako"},client)).rejects.toThrow("MAKO");
+    expect(mocks.writeFile).not.toHaveBeenCalled();
   });
   it("rejects a missing or relative prefix before any generated file changes", async () => {
     vi.stubEnv("STEAM_COMPAT_DATA_PATH", "relative");
@@ -82,10 +121,33 @@ describe("game launch working directory", () => {
     ["D:\\Roaming", "/pfx/dosdevices/d:/Roaming"],
     ["Z:\\home\\deck\\Roaming", "/home/deck/Roaming"],
   ])("maps the launcher profile and script under %s", async (folder, host) => {
-    mocks.userData.mockReturnValueOnce(folder).mockReturnValueOnce(folder);
+    mocks.userData.mockReturnValueOnce(folder);
     const run = await prepareFrameGeneration(lsfg, client);
-    expect(run.env.LSFGVK_CONFIG).toContain(host + "/frame-generation/lsfg.toml");
+    expect(run.env.LSFGVK_CONFIG).toBeUndefined();
     expect(run.helper).toContain(host + "/frame-generation/launch.sh");
+  });
+  it.each(["GE-Proton10-22", "DWProton-11.0-19", "proton-cachyos-11.0-20261203-slr"])(
+    "keeps Steam's %s and shared prefix with and without frame generation", async (tool) => {
+      const selected = "/Steam Library/" + tool + "/proton";
+      vi.stubEnv("POE_PROTON_PATH", selected);
+      vi.stubEnv("POE_PROTON_PINNED", "1");
+      vi.stubEnv("STEAM_COMPAT_TOOL_PATHS", "/steam/Proton 10.0");
+      for (const activeGame of ["POE1", "POE2"] as const) {
+        for (const frameGenerationMode of ["mako", "off", "lsfg"] as const) {
+          const run = await prepareFrameGeneration({ ...lsfg, activeGame, frameGenerationMode }, client);
+          expect(run.env.POE_PROTON_PATH).toBe(selected);
+          const script = mocks.writeFile.mock.lastCall?.[1];
+          expect(script).toContain("export POE_PROTON_PATH='" + selected + "'");
+          expect(script).toContain("export STEAM_COMPAT_DATA_PATH='/home/deck/Applications/POE2-Launcher/compatdata'");
+        }
+      }
+    });
+  it("never mixes a deleted pinned Proton with another tool in the same session", async () => {
+    vi.stubEnv("POE_PROTON_PINNED", "1");
+    vi.stubEnv("STEAM_COMPAT_TOOL_PATHS", "/steam/other");
+    mocks.stat.mockRejectedValueOnce(new Error("missing"));
+    await expect(prepareFrameGeneration(lsfg, client)).rejects.toThrow("런처와 같은 Proton");
+    expect(mocks.writeFile).not.toHaveBeenCalled();
   });
   it("ignores a moved Proton and an empty tool placeholder before selecting a working Steam tool", async () => {
     vi.stubEnv("POE_PROTON_PATH", "/mnt/old/proton");
@@ -119,8 +181,8 @@ describe("game launch working directory", () => {
       );
       const script = String(mocks.writeFile.mock.lastCall?.[1]);
       expect(script).toContain("memory_helper='/home/deck/Deck'\\''s apps/launcher/resources/launch_memory.py'");
-      expect(script).toContain('exec /usr/bin/python3 -I -S "$memory_helper" game "${POE_PROTON_PATH:?}" run "$@"');
-      expect(script).toContain('unset POE_LAUNCHER_THP_DISABLED\nexec "${POE_PROTON_PATH:?}" run "$@"');
+      expect(script).toContain('exec /usr/bin/python3 -I -S "$memory_helper" game ' + (frameGenerationMode === "off" ? "" : '"$plugin" ') + '"${POE_PROTON_PATH:?}" run "$@"');
+      expect(script).toContain('unset POE_LAUNCHER_THP_DISABLED\nexec ' + (frameGenerationMode === "off" ? "" : '"$plugin" ') + '"${POE_PROTON_PATH:?}" run "$@"');
     },
   );
   it.each([
@@ -138,43 +200,6 @@ describe("game launch working directory", () => {
     );
     expect(mocks.writeFile.mock.lastCall?.[1]).not.toContain("launch_memory.py");
   });
-  it.each([
-    ["Jupiter", false],
-    ["Jupiter", true],
-    ["Galileo", false],
-    ["Galileo", true],
-    ["Steam Deck", false],
-  ] as const)(
-    "keeps POE2 DX12 swapchain headroom on %s with FSR %s",
-    async (model, fsrLiteEnabled) => {
-      mocks.readFile.mockImplementation(async (file: unknown) => {
-        const name = String(file);
-        if (name.endsWith("sys_vendor")) return "Valve";
-        if (name.endsWith("product_name")) return model;
-        return "version = 2\n";
-      });
-      const result = await prepareFrameGeneration(
-        {
-          ...DEFAULT_CONFIG,
-          activeGame: "POE2",
-          frameGenerationMode: "mako",
-          fsrLiteEnabled,
-        },
-        "C:\\Game\\PathOfExile_KG.exe",
-      );
-      expect(result.reportProfile).not.toContain(
-        "swapchain_image_count_compatibility",
-      );
-      expect(result.reportProfile).toContain("target_fps = 90");
-      expect(result.reportProfile).not.toContain("base_fps_cap");
-      expect(mocks.writeFile.mock.calls[0][1]).toContain(result.reportProfile);
-      expect(
-        mocks.readFile.mock.calls.some(([file]) =>
-          String(file).endsWith(".ini"),
-        ),
-      ).toBe(false);
-    },
-  );
   it("isolates only the patch process and restores native dxgi on the next launch", async () => {
     vi.stubEnv("WINEDLLOVERRIDES", "foo=n;dxgi=n,b");
     const cfg = {
@@ -199,28 +224,6 @@ describe("game launch working directory", () => {
     }
     expect(process.env.WINEDLLOVERRIDES).toBe("foo=n;dxgi=n,b");
   });
-  it.each(["83N0", "Galileo"])(
-    "uses the effective FSR state for MAKO during and after patch isolation on %s",
-    async (model) => {
-      vi.stubEnv("WINEDLLOVERRIDES", "dxgi=n,b");
-      const config = {
-        ...DEFAULT_CONFIG,
-        activeGame: "POE2" as const,
-        frameGenerationMode: "mako" as const,
-        fsrLiteEnabled: true,
-      };
-      for (const patch of [true, false]) {
-        mocks.readFile.mockResolvedValueOnce("version = 2\n")
-          .mockResolvedValueOnce(model === "83N0" ? "LENOVO" : "Valve")
-          .mockResolvedValueOnce(model);
-        const { env, reportProfile } = await prepareFrameGeneration(config, client, patch);
-        expect(env.WINEDLLOVERRIDES).toBe(patch ? "dxgi=b" : "dxgi=n,b");
-        expect(reportProfile?.includes("swapchain_image_count_compatibility = true"))
-          .toBe(patch && model === "83N0");
-        expect(config.fsrLiteEnabled).toBe(true);
-      }
-    },
-  );
   it.each(["POE1", "POE2"] as const)(
     "separates %s filesystem evidence without changing the Steam command",
     async (activeGame) => {
@@ -254,165 +257,10 @@ describe("game launch working directory", () => {
       "utf8",
     );
   });
-  it.each([true, false])(
-    "keeps the non-Deck POE2 swapchain workaround when FSR is %s",
-    async (fsrLiteEnabled) => {
-      mocks.readFile.mockImplementation(async (file: unknown) => {
-        if (String(file).endsWith("sys_vendor")) return "LENOVO";
-        if (String(file).endsWith("product_name")) return "83N0";
-        return "version = 2\n[global]\nallow_fp16 = true\n";
-      });
-      const { reportProfile } = await prepareFrameGeneration(
-        {
-          ...DEFAULT_CONFIG,
-          activeGame: "POE2",
-          frameGenerationMode: "mako",
-          fsrLiteEnabled,
-        },
-        "C:\\Game\\PathOfExile_KG.exe",
-      );
-      if (fsrLiteEnabled)
-        expect(reportProfile).not.toContain(
-          "swapchain_image_count_compatibility",
-        );
-      else
-        expect(reportProfile).toContain(
-          "swapchain_image_count_compatibility = true",
-        );
-    },
-  );
-  it.each([
-    ["Galileo", false],
-    ["Galileo", true],
-    ["Jupiter", false],
-    ["Jupiter", true],
-    ["83N0", false],
-    ["83N0", true],
-  ] as const)(
-    "omits the POE1 MAKO swapchain override on %s with saved POE2 FSR %s",
-    async (model, fsrLiteEnabled) => {
-      const input =
-        'version = 2\n[[profile]]\nname = "other"\nswapchain_image_count_compatibility = true\n';
-      mocks.readFile.mockImplementation(async (file: unknown) => {
-        const name = String(file);
-        if (name.endsWith("sys_vendor"))
-          return model === "83N0" ? "LENOVO" : "Valve";
-        if (name.endsWith("product_name")) return model;
-        return input;
-      });
-      const cfg = {
-        ...DEFAULT_CONFIG,
-        activeGame: "POE1" as const,
-        fsrLiteEnabled,
-      };
-      const exe = "C:\\Game\\PathOfExile_KG.exe";
-      const { reportProfile, env } = await prepareFrameGeneration(
-        { ...cfg, frameGenerationMode: "mako" },
-        exe,
-      );
-      expect(reportProfile).not.toContain(
-        "swapchain_image_count_compatibility",
-      );
-      expect(reportProfile).toContain("multiplier = 2");
-      expect(reportProfile).toContain("anti_lag = true");
-      expect(env.ENABLE_MAKO).toBe("1");
-      expect(mocks.writeFile.mock.calls[0][1]).toBe(
-        input + "\n" + reportProfile + "\n",
-      );
-      const lsfg = await prepareFrameGeneration(
-        { ...cfg, frameGenerationMode: "lsfg" },
-        exe,
-      );
-      expect(lsfg.reportProfile).toContain(
-        "preserve_swapchain_image_count = true",
-      );
-      await prepareFrameGeneration({ ...cfg, frameGenerationMode: "off" }, exe);
-      expect(
-        mocks.readFile.mock.calls.some(([file]) =>
-          String(file).endsWith(".ini"),
-        ),
-      ).toBe(false);
-      expect(
-        mocks.writeFile.mock.calls.some(([file]) =>
-          String(file).endsWith(".ini"),
-        ),
-      ).toBe(false);
-    },
-  );
-  it.each([
-    ["Valve", "Jupiter", 90],
-    ["Valve\n", "Galileo\n", 90],
-    ["LENOVO", "83N0", 144],
-    ["ASUSTeK COMPUTER INC.", "ROG Ally", 144],
-    ["", "", 144],
-  ])("selects MAKO target for %s/%s", (vendor, product, fps) => {
-    expect(makoTargetFps(vendor, product)).toBe(fps);
-  });
-
-  it.each([90, 144])(
-    "writes the device's %i FPS into the isolated MAKO profile",
-    async (fps) => {
-      mocks.readFile.mockImplementation(async (file: unknown) => {
-        if (String(file).endsWith("sys_vendor"))
-          return fps === 90 ? "Valve" : "LENOVO";
-        if (String(file).endsWith("product_name"))
-          return fps === 90 ? "Galileo" : "83N0";
-        return 'version = 2\n[global]\nallow_fp16 = true\n[[profile]]\nname = "mako"\ntarget_fps = 90\n';
-      });
-      await prepareFrameGeneration(
-        { ...DEFAULT_CONFIG, frameGenerationMode: "mako" },
-        "C:\\Kakaogames\\Path of Exile2\\PathOfExile_KG.exe",
-      );
-      const call = mocks.writeFile.mock.calls.find(([target]) =>
-        String(target).endsWith("mako.toml.tmp"),
-      );
-      expect(call?.[1]).toContain(
-        `name = "POE Launcher Frame Generation"\nmultiplier = 2`,
-      );
-      expect(
-        String(call?.[1]).split('name = "POE Launcher Frame Generation"')[1],
-      ).toContain(`target_fps = ${fps}`);
-      const managed = String(call?.[1]).split(
-        'name = "POE Launcher Frame Generation"',
-      )[1];
-      expect(managed).toContain('frame_generation_model = "mako-fg"');
-      expect(managed).toContain('mako_fg_mode = "performance"');
-      expect(managed).toContain("anti_lag = true");
-      expect(managed).toContain("scaling_enabled = false");
-      if (fps === 144) expect(managed).toContain("base_fps_cap = 72");
-      else expect(managed).not.toContain("base_fps_cap");
-    },
-  );
-  it.each([
-    ["2", 72],
-    ["3", 48],
-    ["4", 36],
-  ] as const)(
-    "caps non-Deck native FPS for %sx generation",
-    async (multiplier, cap) => {
-      mocks.readFile.mockImplementation(async (file: unknown) => {
-        if (String(file).endsWith("sys_vendor")) return "LENOVO";
-        if (String(file).endsWith("product_name")) return "83N0";
-        return "version = 2\n[global]\nallow_fp16 = true\n";
-      });
-      await prepareFrameGeneration(
-        {
-          ...DEFAULT_CONFIG,
-          frameGenerationMode: "mako",
-          lsfgMultiplier: multiplier,
-        },
-        "C:\\Game\\PathOfExile_KG.exe",
-      );
-      const call = mocks.writeFile.mock.calls.find(([target]) =>
-        String(target).endsWith("mako.toml.tmp"),
-      );
-      expect(call?.[1]).toContain(`base_fps_cap = ${cap}`);
-    },
-  );
   it.each([
     [
       "C:\\Kakaogames\\Path of Exile2\\PathOfExile_KG.exe",
-      "/home/deck/Applications/POE2-Launcher/compatdata/pfx/dosdevices/c:/Kakaogames/Path of Exile2",
+      "/home/deck/Applications/POE2-Launcher/compatdata/pfx/drive_c/Kakaogames/Path of Exile2",
     ],
     [
       "Z:\\home\\deck\\Games\\Path of Exile2\\PathOfExile_KG.exe",
@@ -426,7 +274,7 @@ describe("game launch working directory", () => {
         executable,
       );
       expect(result.workingDirectory).toBe(directory);
-      expect(result.env.ENABLE_MAKO).toBe("1");
+      expect(result.env.ENABLE_MAKO).toBeUndefined();
       expect(result.env.DISABLE_LSFGVK).toBe("1");
       expect(result.helper).toContain(
         "/POE2 Unofficial Launcher/frame-generation/launch.sh",
@@ -437,10 +285,8 @@ describe("game launch working directory", () => {
         "utf8",
       );
       const helper = String(mocks.writeFile.mock.lastCall?.[1]);
-      expect(helper).toContain("export MAKO_ANTI_LAG='1'");
-      expect(helper).toContain("export VKD3D_SWAPCHAIN_LATENCY_FRAMES='1'");
-      expect(helper).toContain("export DXVK_CONFIG='dxgi.maxFrameLatency = 1;");
-      expect(mocks.rename).toHaveBeenCalledTimes(2);
+      expect(helper).toContain("mako-run");
+      expect(mocks.rename).toHaveBeenCalledTimes(1);
       expect(
         mocks.writeFile.mock.calls.every(([target]) =>
           String(target).includes("POE2 Unofficial Launcher"),

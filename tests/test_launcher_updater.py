@@ -423,6 +423,11 @@ class Tests(unittest.TestCase):
         wrapper.chmod(0o755)
         self.updater.migrate_wrapper()
         updated = wrapper.read_text()
+        self.assertIn('"$POE_GAMEPAD_STATE.paused"', updated)
+        previous = updated.replace(' "$POE_GAMEPAD_STATE.paused"', '')
+        wrapper.write_text(previous)
+        self.updater.migrate_wrapper()
+        self.assertEqual(wrapper.read_text(), updated)
         self.assertIn('--apply-only', updated)
         self.assertNotIn('--check-and-apply', updated)
         self.assertLess(updated.index('export POE_GAMEPAD_STATE'), updated.index('while true; do'))
@@ -439,7 +444,7 @@ class Tests(unittest.TestCase):
         runtime = self.base / "Deck's Library/SteamLinuxRuntime_sniper/_v2-entry-point"
         fresh = m._wrapper(self.base / 'Proton 10.0/proton', runtime)
         old = (fresh[:fresh.index('  poe_run=()')] +
-               '  ' + shlex.quote(str(runtime)) + ' --verb=run -- ' +
+               '  "$slr_entry" --verb=run -- ' +
                fresh[fresh.index('"$POE_PROTON_PATH" run '):])
         helper = bridge.with_name('launch_memory.py')
         wrapper.write_text(old)
@@ -453,6 +458,10 @@ class Tests(unittest.TestCase):
         self.updater.migrate_wrapper()
         self.assertEqual(wrapper.read_text(), fresh)
         helper.touch()
+        # Legacy wrappers used the literal runtime path, including spaces and quotes.
+        wrapper.write_text(old.replace('"$slr_entry"', shlex.quote(str(runtime))))
+        self.updater.migrate_wrapper()
+        self.assertEqual(wrapper.read_text(), fresh.replace('"$slr_entry"', shlex.quote(str(runtime))))
         for custom in [old.replace('POE2 Unofficial Launcher.exe', 'another.exe'),
                        old + '  /sniper --verb=run -- "$POE_PROTON_PATH" run another.exe\n']:
             wrapper.write_text(custom)

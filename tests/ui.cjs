@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const dom = new JSDOM('<div id="root"></div>');
 global.window=dom.window;global.document=dom.window.document;global.navigator=dom.window.navigator;
 const calls=[];let installed=false;let registered=false;let toolsInstalled=false;let wizardApp=0;const id=0x90000001;
-const expected={name:'POE2 Launcher',exe:'/bin/bash',home:'"/home/deck/Applications/POE2-Launcher"',options:'/home/deck/Applications/POE2-Launcher/launch-poe2.sh'};
+const expected={name:'POE2 Launcher',exe:'/bin/bash',home:'"/home/deck/Applications/POE2-Launcher"',options:'/bin/bash /home/deck/Applications/POE2-Launcher/launch-poe2.sh --steam-command %command%'};
 let entry, saves=0;
 global.App={m_CurrentUser:{strSteamID:'76561197960265851'}};
 global.appStore={GetAppOverviewByAppID:()=>registered?{}:null};

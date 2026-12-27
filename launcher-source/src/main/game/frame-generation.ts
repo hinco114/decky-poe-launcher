@@ -6,22 +6,9 @@ import { app } from "electron";
 import { fsrLiteOverrides } from "./fsr-lite";
 import { storageSuffix } from "./script-log";
 import { getFrameGenerationMode } from "../../shared/frame-generation";
-import { findLinuxHomeZPath } from "../utils/lsfg-config";
 import { isWineEnvironment } from "../utils/wine";
 
 import type { AppConfig } from "../../shared/types";
-
-const PROFILE_NAME = "POE Launcher Frame Generation";
-
-function availableProfileName(content: string) {
-  if (!content.includes(PROFILE_NAME)) return PROFILE_NAME;
-  const names = new Set(
-    [...content.matchAll(/^[ \t]*name[ \t]*=[ \t]*(["'])(.*?)\1/gm)].map((match) => match[2]),
-  );
-  let name = PROFILE_NAME;
-  for (let n = 2; names.has(name); n++) name = PROFILE_NAME + " (" + n + ")";
-  return name;
-}
 
 // AppData can be redirected to a mapped drive. Only C: has drive_c
 // guaranteed by the prefix. Z: already exposes the host filesystem.
@@ -35,28 +22,48 @@ function hostFile(target: string, prefix: string | undefined) {
   return prefix.replace(/\/$/, "") + "/pfx/" + root + "/" + suffix;
 }
 
-const MAKO_ANTI_LAG_DXVK_OPTIONS = [
-  "dxgi.maxFrameLatency = 1",
-  "d3d9.maxFrameLatency = 1",
-  "dxvk.latencySleep = True",
-  "dxvk.disableNvLowLatency2 = True",
-  "dxvk.enableNvLowLatency2 = False",
-].join("; ");
+type Engine = "off" | "lsfg" | "mako";
 
-export function makoTargetFps(vendor: string, product: string): number {
-  return vendor.trim().toLowerCase() === "valve" &&
-    /^(jupiter|galileo|steam deck)$/i.test(product.trim())
-    ? 90
-    : 144;
+// Decky indexes non-Steam games by the unsigned high word of a shortcut GameID.
+function shortcutId(env: NodeJS.ProcessEnv) {
+  const id = env.SteamGameId;
+  if (id && /^\d{1,20}$/.test(id)) {
+    const value = BigInt(id);
+    const app = value >> 32n;
+    if ((value & 0xffffffffn) === 0x02000000n && app >= 0x80000000n && app <= 0xffffffffn)
+      return String(app);
+  }
+  return [env.SteamAppId, env.STEAM_COMPAT_APP_ID].find(id =>
+    id && /^[1-9]\d{0,9}$/.test(id) && Number(id) <= 0xffffffff);
 }
 
-async function deviceMakoTargetFps(): Promise<number> {
-  const [vendor, product] = await Promise.all(
-    ["sys_vendor", "product_name"].map((name) =>
-      fs.readFile(`Z:\\sys\\class\\dmi\\id\\${name}`, "utf8").catch(() => ""),
-    ),
-  );
-  return makoTargetFps(vendor, product);
+async function pluginCommand(mode: Exclude<Engine, "off">) {
+  const base = process.env.POE_LAUNCHER_BASE ?? "";
+  const linuxHome = process.env.HOME?.startsWith("/") ? process.env.HOME :
+    base.startsWith("/") && base.endsWith("/Applications/POE2-Launcher")
+      ? path.posix.dirname(path.posix.dirname(base)) : "";
+  const home = linuxHome && "Z:" + linuxHome;
+  const names = mode === "mako" ? [".local/bin/mako-run", ".local/bin/mako-launch"] : [".lsfg"];
+  if (home) {
+    for (const name of names) {
+      const file = path.win32.join(home, name);
+      const info = await fs.stat(file).catch(() => null);
+      if (info?.isFile() && info.size !== 0) return file.slice(2).replace(/\\/g, "/");
+    }
+    // Decky LSFG-VK uses the global implicit layer with Steam AppID matching.
+    // The .lsfg wrapper is optional and only needed for per-game workarounds.
+    if (mode === "lsfg") {
+      // Steam Linux Runtime 4 relocates the manifest into pressure-vessel
+      // overrides, leaving the original manifest directory empty.
+      for (const source of [".local/share/vulkan/implicit_layer.d/VkLayer_LSFGVK_frame_generation.json",
+        ".local/lib/liblsfg-vk-layer.so"]) {
+        const info = await fs.stat(path.win32.join(home, source)).catch(() => null);
+        if (info?.isFile() && info.size !== 0) return undefined;
+      }
+    }
+  }
+  throw new Error((mode === "mako" ? "MAKO" : "LSFG-VK") +
+    " 실행 파일을 찾지 못했습니다. Decky 플러그인에서 설치 상태와 POE2 Launcher 프로필을 확인하거나 해당 버튼을 끄세요.");
 }
 
 export function createFrameGenerationEnvironment(
@@ -69,7 +76,7 @@ export function createFrameGenerationEnvironment(
     config.activeGame === "POE2" && config.fsrLiteEnabled === true,
   );
   for (const key of Object.keys(env)) {
-    if (/^(LSFG|LSFGVK|MAKO|ENABLE_MAKO|DISABLE_MAKO)/i.test(key)) {
+    if (/^(?:ENABLE_|DISABLE_)?(?:LSFG|MAKO)/i.test(key)) {
       delete env[key];
     }
   }
@@ -80,22 +87,17 @@ export function createFrameGenerationEnvironment(
   env.DISABLE_MAKO_SPATIAL_SCALING = "1";
   const mode = getFrameGenerationMode(config);
   if (mode === "lsfg") {
+    delete env.DISABLE_LSFG;
     delete env.DISABLE_LSFGVK;
-    env.LSFGVK_PROFILE = PROFILE_NAME;
-  }
-  if (mode === "mako") {
+    delete env.DISABLE_LSFGVK_EXPERIMENTAL;
+  } else if (mode === "mako") {
     delete env.DISABLE_MAKO;
-    env.ENABLE_MAKO = "1";
-    env.MAKO_PROFILE = PROFILE_NAME;
-    env.MAKO_DISABLE_HDR_EXPOSURE = "1";
-    env.DXVK_HDR = "0";
-    env.DISABLE_VK_LAYER_VALVE_steam_overlay_1 = "1";
-    // MAKO's own wrapper normally applies Anti-Lag before Proton starts.
-    env.MAKO_ANTI_LAG = "1";
-    env.DXVK_CONFIG = inherited.DXVK_CONFIG
-      ? `${MAKO_ANTI_LAG_DXVK_OPTIONS}; ${inherited.DXVK_CONFIG}`
-      : MAKO_ANTI_LAG_DXVK_OPTIONS;
-    env.VKD3D_SWAPCHAIN_LATENCY_FRAMES ||= "1";
+    delete env.DISABLE_MAKO_SPATIAL_SCALING;
+  }
+  delete env.ENABLE_GAMESCOPE_WSI;
+  if (mode !== "off") {
+    const id = shortcutId(inherited);
+    if (id) env.SteamAppId = id;
   }
   return env;
 }
@@ -107,7 +109,7 @@ export async function prepareFrameGeneration(
 ): Promise<{
   env: NodeJS.ProcessEnv;
   helper?: string;
-  reportProfile?: string;
+  engine?: Engine;
   workingDirectory?: string;
 }> {
   if (!isWineEnvironment()) return { env: { ...process.env } };
@@ -118,74 +120,18 @@ export async function prepareFrameGeneration(
     env.WINEDLLOVERRIDES = env.WINEDLLOVERRIDES!.replace(/dxgi=n,b$/, "dxgi=b");
   }
   const mode = getFrameGenerationMode(config);
-  if (mode === "off") {
-    // The wrapper disables WSI for Electron. Let the game use Gamescope's
-    // default presentation path when neither frame generation layer is active.
-    delete env.ENABLE_GAMESCOPE_WSI;
-    return prepareUnixHelper(env, executablePath, config.activeGame);
-  }
-  const home = findLinuxHomeZPath();
-  if (!home)
-    throw new Error("프레임 생성 설정을 위한 리눅스 홈을 찾지 못했습니다.");
-  const sourceDirectory = mode === "lsfg" ? "lsfg-vk" : "mako-render";
-  const source = `${home}\\.config\\${sourceDirectory}\\conf.toml`;
-  const content = await fs.readFile(source, "utf8");
-  const header = content.split(/^[ \t]*\[/m, 1)[0];
-  if (!/^[ \t\uFEFF]*version[ \t]*=[ \t]*2[ \t]*(?:#.*)?$/m.test(header)) {
-    throw new Error(`${sourceDirectory}의 version = 2 설정이 필요합니다.`);
-  }
-  const profileName = availableProfileName(content);
-  env[mode === "lsfg" ? "LSFGVK_PROFILE" : "MAKO_PROFILE"] = profileName;
-  const multiplier = Number(config.lsfgMultiplier) || 2;
-  const targetFps = mode === "mako" ? await deviceMakoTargetFps() : 0;
-  const profile = [
-    "[[profile]]",
-    `name = "${profileName}"`,
-    `multiplier = ${multiplier}`,
-    "performance_mode = true",
-    "flow_scale = 0.65",
-    ...(mode === "lsfg"
-      ? ["preserve_swapchain_image_count = true"]
-      : [
-          'frame_generation_model = "mako-fg"',
-          'mako_fg_mode = "performance"',
-          "anti_lag = true",
-          "scaling_enabled = false",
-          "frame_generation_provisioned = true",
-          "frame_generation_enabled = true",
-          "adaptive = false",
-          `target_fps = ${targetFps}`,
-          // Fixed mode ignores target_fps; cap native frames to leave room for FG.
-          ...(targetFps === 144
-            ? [`base_fps_cap = ${Math.floor(targetFps / multiplier)}`]
-            : []),
-          // The isolated patch process uses Wine's built-in DXGI, so it
-          // needs the same MAKO compatibility setting as a launch with FSR off.
-          ...(config.activeGame === "POE2" &&
-          targetFps === 144 &&
-          (!config.fsrLiteEnabled || isolatePatch)
-            ? ["swapchain_image_count_compatibility = true"]
-            : []),
-          'pacing = "none"',
-        ]),
-  ].join("\n");
-  const directory = path.join(app.getPath("userData"), "frame-generation");
-  const target = path.join(directory, `${mode}.toml`);
-  const linuxTarget = hostFile(target, env.STEAM_COMPAT_DATA_PATH);
-  env[mode === "lsfg" ? "LSFGVK_CONFIG" : "MAKO_CONFIG"] = linuxTarget;
-  env.ENABLE_GAMESCOPE_WSI = "0";
-  const launch = await prepareUnixHelper(env, executablePath, config.activeGame, {
-    target,
-    contents: content.trimEnd() + "\n\n" + profile + "\n",
-  });
-  return { ...launch, reportProfile: profile };
+  const launch = await prepareUnixHelper(env, executablePath, config.activeGame, mode);
+  return { ...launch, engine: mode };
 }
 
 async function resolveProton(env: NodeJS.ProcessEnv) {
   const candidates = new Set<string>();
   if (env.POE_PROTON_PATH?.startsWith("/")) candidates.add(env.POE_PROTON_PATH);
-  for (const directory of (env.STEAM_COMPAT_TOOL_PATHS ?? "").split(":")) {
-    if (directory.startsWith("/")) candidates.add(path.posix.join(directory, "proton"));
+  const pinned = env.POE_PROTON_PINNED === "1";
+  if (!pinned) {
+    for (const directory of (env.STEAM_COMPAT_TOOL_PATHS ?? "").split(":")) {
+      if (directory.startsWith("/")) candidates.add(path.posix.join(directory, "proton"));
+    }
   }
   for (const candidate of candidates) {
     try {
@@ -195,6 +141,9 @@ async function resolveProton(env: NodeJS.ProcessEnv) {
       // A tool may have moved to another Steam library since installation.
     }
   }
+  if (pinned) throw new Error(
+    "런처와 같은 Proton을 찾지 못했습니다. Steam 호환 설정에서 설치된 Proton을 선택하거나 강제 지정을 해제하고 런처를 다시 실행하세요.",
+  );
   throw new Error(
     "Proton 실행 파일을 찾지 못했습니다. Decky에서 런처 설치/복구를 누른 뒤 Steam 라이브러리의 POE2 Launcher로 실행해 주세요.",
   );
@@ -204,7 +153,7 @@ export async function prepareUnixHelper(
   env: NodeJS.ProcessEnv,
   executablePath: string,
   game: AppConfig["activeGame"],
-  profileFile?: { target: string; contents: string },
+  mode: Engine = "off",
 ) {
   env.POE_PROTON_PATH = await resolveProton(env);
   const directory = path.join(app.getPath("userData"), "frame-generation");
@@ -215,19 +164,14 @@ export async function prepareUnixHelper(
   if (!/^[A-Za-z]:\\/.test(gameDirectory)) {
     throw new Error("게임 작업 폴더의 Linux 경로를 확인하지 못했습니다.");
   }
-  const suffix = gameDirectory.slice(3).replace(/\\/g, "/");
-  const workingDirectory =
-    gameDirectory[0].toLowerCase() === "z"
-      ? `/${suffix}`
-      : `${prefix.replace(/\/$/, "")}/pfx/dosdevices/${gameDirectory[0].toLowerCase()}:/${suffix}`;
+  const workingDirectory = hostFile(gameDirectory, prefix);
+  const plugin = mode === "off" ? undefined : await pluginCommand(mode);
   const exports = Object.entries(env)
     .filter(
       ([key]) =>
-        /^(LSFG|DISABLE_LSFG|MAKO|ENABLE_MAKO|DISABLE_MAKO|POE_PROTON_PATH$|WINEDLLOVERRIDES$|ENABLE_GAMESCOPE_WSI$|DXVK_HDR$|DISABLE_VK_LAYER_VALVE_steam_overlay_1$)/.test(
-          key,
-        ) ||
-        (env.MAKO_ANTI_LAG === "1" &&
-          (key === "DXVK_CONFIG" || key === "VKD3D_SWAPCHAIN_LATENCY_FRAMES")),
+        /^(?:DISABLE_LSFG|DISABLE_LSFGVK|DISABLE_LSFGVK_EXPERIMENTAL|DISABLE_MAKO|DISABLE_MAKO_SPATIAL_SCALING|POE_PROTON_PATH|WINEDLLOVERRIDES)$/.test(key) ||
+        (env.POE_PROTON_PINNED === "1" && key === "STEAM_COMPAT_DATA_PATH") ||
+        (mode !== "off" && key === "SteamAppId" && shortcutId(env) === env[key]),
     )
     .map(
       ([key, value]) =>
@@ -236,16 +180,22 @@ export async function prepareUnixHelper(
   const base = env.POE_LAUNCHER_BASE ?? "";
   const restorePages = env.POE_LAUNCHER_THP_DISABLED === "1" &&
     base.startsWith("/") && !base.includes("\n");
+  const command = (plugin ? '"$plugin" ' : "") + '"${POE_PROTON_PATH:?}" run "$@"';
   const script = [
     "#!/bin/bash",
     "set -e",
     'cd -- "$1"',
     "shift",
     "unset ENABLE_GAMESCOPE_WSI",
-    "while IFS='=' read -r key value; do",
-    '  case "$key" in LSFG*|DISABLE_LSFG*|MAKO*|ENABLE_MAKO*|DISABLE_MAKO*) unset "$key";; esac',
-    "done < <(env)",
+    // Enumerate names only. Multiline environment values are not assignments.
+    'for key in "${!LSFG@}" "${!ENABLE_LSFG@}" "${!DISABLE_LSFG@}" "${!MAKO@}" "${!ENABLE_MAKO@}" "${!DISABLE_MAKO@}"; do',
+    '  unset -v "$key"',
+    "done",
     ...exports,
+    ...(plugin ? [
+      `plugin='${plugin.replace(/'/g, "'\\''")}'`,
+      '[[ -x "$plugin" ]] || { echo "Frame generation wrapper unavailable" >&2; exit 126; }',
+    ] : []),
     `storage="$0${storageSuffix(game)}"`,
     '  (tmp=$(mktemp "$storage.XXXXXX") && (findmnt -n -o FSTYPE -T . || stat -f -c %T .) > "$tmp" && mv -fT -- "$tmp" "$storage") 2>/dev/null || true',
     ...(restorePages
@@ -253,27 +203,20 @@ export async function prepareUnixHelper(
           `memory_helper='${base.replace(/'/g, "'\\''")}/launcher/resources/launch_memory.py'`,
           'if [[ -f "$memory_helper" && -x /usr/bin/python3 ]]; then',
           '  export POE_LAUNCHER_THP_DISABLED=1',
-          '  exec /usr/bin/python3 -I -S "$memory_helper" game "${POE_PROTON_PATH:?}" run "$@"',
+          '  exec /usr/bin/python3 -I -S "$memory_helper" game ' + command,
           'fi',
           'unset POE_LAUNCHER_THP_DISABLED',
         ]
       : []),
-    'exec "${POE_PROTON_PATH:?}" run "$@"',
+    'exec ' + command,
     "",
   ].join("\n");
-  // Finish both writes before publishing either generated file. A failed
-  // script write (e.g. disk full) must leave the previous profile intact.
   await fs.mkdir(directory, { recursive: true });
-  const files = profileFile ? [profileFile] : [];
-  files.push({ target, contents: script });
   try {
-    for (const file of files)
-      await fs.writeFile(file.target + ".tmp", file.contents, "utf8");
-    for (const file of files)
-      await fs.rename(file.target + ".tmp", file.target);
+    await fs.writeFile(target + ".tmp", script, "utf8");
+    await fs.rename(target + ".tmp", target);
   } catch (error) {
-    for (const file of files)
-      await fs.rm(file.target + ".tmp", { force: true }).catch(() => {});
+    await fs.rm(target + ".tmp", { force: true }).catch(() => {});
     throw error;
   }
   return { env, helper, workingDirectory };

@@ -2366,9 +2366,11 @@ function App() {
                             )
                           }
                           title={
-                            engine === "mako" && makoUsesDx12
+                            !makoUsesDx12
+                              ? "카카오 실행용 설정입니다. GGG 직접 실행에는 적용되지 않습니다."
+                              : engine === "mako"
                               ? `MAKO를 켜면 ${config.activeGame} 렌더러가 DirectX 12로 변경됩니다.`
-                              : "변경 후 게임을 다시 실행하면 적용됩니다"
+                              : "LSFG-VK 세부 설정은 Decky의 POE2 Launcher 프로필에서 변경하세요."
                           }
                           aria-pressed={active}
                         >

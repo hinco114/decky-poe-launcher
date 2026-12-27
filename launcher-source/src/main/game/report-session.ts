@@ -396,7 +396,7 @@ export function recordRun(
   game: string,
   channel: string,
   env: NodeJS.ProcessEnv,
-  profile = "",
+  engine = "",
   helper?: string,
   trial = "normal",
   fileCacheRequested = false,
@@ -414,6 +414,8 @@ export function recordRun(
     return;
   }
   const fg =
+    engine === "mako" ? "MAKO" : engine === "lsfg" ? "LSFG-VK" :
+    engine === "off" || channel === "GGG" ? "OFF" :
     env.ENABLE_MAKO === "1" ? "MAKO" : env.LSFGVK_PROFILE ? "LSFG-VK" : "OFF";
   const dxgi = (env.WINEDLLOVERRIDES ?? "")
     .split(";")
@@ -427,20 +429,12 @@ export function recordRun(
           ? "패치 중 분리"
           : "OFF";
   run.fsr = fsr === "ON";
-  const options = profile
-    .split("\n")
-    .filter((x) =>
-      /^(?:multiplier|performance_mode|flow_scale|frame_generation_model|mako_fg_mode|anti_lag|adaptive|target_fps|base_fps_cap|swapchain_image_count_compatibility|preserve_swapchain_image_count|pacing) = (?:\d{1,3}(?:\.\d+)?|true|false|"mako-fg"|"performance"|"none")$/.test(
-        x,
-      ),
-    )
-    .map((x) => x.replace(" = ", "="));
   run.settings =
     (trial === "normal" ? "" : "OptiScaler 테스트 " + trial + " · ") +
     fg +
     " / FSR " +
     fsr +
-    (options.length ? "\n" + options.join(" ") : "") +
+    (fg === "OFF" ? "" : "\n프레임 생성 설정은 플러그인 프로필 사용") +
     cache;
 }
 const readHost = async (file: string) =>
@@ -501,6 +495,19 @@ export function mountedFormat(
   }
   return modeOnly ? mode : format;
 }
+// Only report recognized product/version strings, never custom directory names.
+export function protonLabel(proton: string, version: string) {
+  const folder = path.posix.basename(path.posix.dirname(proton));
+  const build = version.trim().replace(/^\d+\s+/, "");
+  const custom = /^(?:GE-Proton|Proton-GE|DW[- ]?Proton|(?:Proton-)?CachyOS(?:-Proton)?)(?:[-_ ]?\d+(?:\.\d+)*[a-z]?)?(?:[-_ ](?:\d+[a-z]?|slr|x86_64|v[234]|native|latest|stable))*$/i;
+  for (const value of [build, folder]) {
+    if (value.length <= 80 && custom.test(value)) return value;
+  }
+  if (/^Proton Experimental$/i.test(folder)) return folder;
+  return build.match(/\bproton[- ]?(?:experimental|hotfix|[\d.-]+[a-z]?)/i)?.[0] ??
+    folder.match(/^Proton[- ]?(?:Experimental|Hotfix|[\d.-]+)$/i)?.[0] ?? "미확인";
+}
+
 export async function environment(
   dir: string | null,
   game: string,
@@ -530,14 +537,7 @@ export async function environment(
       ? "모델 " + model.trim()
       : "기기 미확인");
   const system = osLabel(host, runtime);
-  const tool =
-    version.match(
-      /\b(?:ge-)?proton[- ]?(?:experimental|hotfix|[\d.-]+[a-z]?)/i,
-    )?.[0] ??
-    proton.match(
-      /\/((?:GE-)?Proton[- ]?(?:Experimental|Hotfix|[\d.-]+))\/proton$/i,
-    )?.[1] ??
-    "미확인";
+  const tool = protonLabel(proton, version);
   let format = mountedFormat(
     dir ?? "",
     process.env.STEAM_COMPAT_DATA_PATH ?? "",
@@ -592,4 +592,69 @@ export async function environment(
         ? "게임 실행 준비 단계"
         : "이번 런처에서 실행 요청 기록 없음",
   ].join("\n");
+}
+
+// Only bounded cursors and launch settings cross the Electron restart.
+// No command lines, authentication data, client log text or pending submissions.
+export function playingClient() {
+  if (!scriptRun || scriptRun.ended !== undefined || scriptRun.clients.size !== 1)
+    return undefined;
+  return [...scriptRun.clients][0];
+}
+
+export async function saveRuns() {
+  return Promise.all([...latest].map(async ([id, run]) => {
+    const { marks, clients, script, ...data } = run;
+    return {
+      id, data, marks: [...marks], playing: clients.size > 0,
+      script: script && { start: await script.start, end: await script.end },
+    };
+  }));
+}
+
+const validRunTime = (time: number) =>
+  Number.isSafeInteger(time) && time >= 0 && time < 8.64e15 - 9 * 3600000;
+
+function validCursor(cursor: LogCursor) {
+  return Number.isSafeInteger(cursor.size) && cursor.size >= 0 &&
+    Number.isFinite(cursor.ino) && Number.isFinite(cursor.mtime) &&
+    (cursor.digest === undefined || typeof cursor.digest === "string") &&
+    (cursor.cutLine === undefined || typeof cursor.cutLine === "boolean");
+}
+
+export function resumeRuns(rows: Awaited<ReturnType<typeof saveRuns>>, ended: number) {
+  const file = scriptPath();
+  if (!validRunTime(ended)) throw Error("Invalid game end time");
+  const restored = new Map<string, Run>();
+  for (const { id, data, marks, playing, script } of rows) {
+    if (typeof id !== "string" || !/^POE[12]\/(Kakao|GGG)$/.test(id) || restored.has(id) ||
+        typeof data.dir !== "string" || typeof data.settings !== "string" ||
+        typeof playing !== "boolean" || !validRunTime(data.time) ||
+        [data.detected, data.ended].some(t => t !== undefined && !validRunTime(t)) ||
+        [data.proton, data.storage].some(v => v !== undefined && typeof v !== "string") ||
+        (data.fsr !== undefined && typeof data.fsr !== "boolean") ||
+        !Array.isArray(marks) || marks.length > 3 ||
+        marks.some(([name, cursor]) => typeof name !== "string" || !validRunTime(cursor.from) ||
+          !validCursor(cursor) || (cursor.end !== undefined && !validCursor(cursor.end))) ||
+        (script !== undefined && (!script || typeof script !== "object" || Array.isArray(script))) ||
+        [script?.start, script?.end].some(c => c !== undefined &&
+          (!Number.isSafeInteger(c.size) || c.size < 0 || !Number.isFinite(c.ino) || typeof c.hash !== "string")))
+      throw Error("Invalid run");
+    const { dir, settings, time, detected, ended: previousEnd, fsr, proton, storage } = data;
+    const run: Run = { dir, settings, time, detected, ended: previousEnd, fsr, proton, storage,
+      marks: new Map(marks), clients: new Set() };
+    if (playing) run.ended = ended;
+    if (file && script) {
+      run.script = { file, start: Promise.resolve(script.start) };
+      // A closed log whose final stat failed must stay unknown. Reopening
+      // its range now would include another game's helper output.
+      if (!playing || script.end) run.script.end = Promise.resolve(script.end);
+      else stopScriptLog(run.script);
+    }
+    restored.set(id, run);
+  }
+  for (const [id, run] of restored) {
+    pending.delete(id);
+    latest.set(id, run);
+  }
 }

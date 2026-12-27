@@ -25,6 +25,10 @@ type Status = (value: UpdateStatus) => void;
 let pendingUpdate: Promise<void> | null = null;
 let pendingRestart: Promise<void> | null = null;
 
+export function portableUpdateBusy() {
+  return !!(pendingUpdate || pendingRestart);
+}
+
 export function validateLauncherUpdate(value: unknown): Manifest {
   if (!value || typeof value !== "object")
     throw new Error("런처 업데이트 정보가 올바르지 않습니다.");

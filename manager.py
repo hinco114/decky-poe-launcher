@@ -11,7 +11,7 @@ import struct
 import tempfile
 import zipfile
 
-from launcher_updater import (digest, ensure_no_game_data, ensure_stopped as check_processes,
+from launcher_updater import (GAMEPAD_WRAPPER, MEMORY_WRAPPER, digest, ensure_no_game_data, ensure_stopped as check_processes,
                               extract_runtime, installed_build, missing_runtime_file,
                               recover_extraction, recover_runtime)
 
@@ -20,6 +20,61 @@ ASSETS = {'capsule': 0, 'hero': 1, 'logo': 2, 'wide': 3}
 ARTWORK = (*ASSETS, 'icon')
 DEPENDENCIES = [(3658110, 'Proton 10.0', 'Proton 10.0/proton'),
                 (1628350, 'Steam Linux Runtime 3.0 (sniper)', 'SteamLinuxRuntime_sniper/_v2-entry-point')]
+
+# Steam expands %command% after our native script. Never evaluate the expanded
+# command as shell text or send the Bash target to Wine. Keep the selected SLR
+# when Steam supplies one, otherwise use the installed sniper runtime.
+STEAM_SELECTION = r'''unset POE_PROTON_PINNED
+if [[ ${1-} == --steam-command ]]; then
+  shift
+  fail_selection() {
+    echo '[Proton] Invalid Steam command or missing Proton. Disable forced compatibility or select an installed Proton version.' | tee -a "$base/launcher.log" >&2
+    exit 64
+  }
+  [[ $# -gt 0 && ( ${!#} == /bin/bash || ${!#} == /usr/bin/bash ) ]] || fail_selection
+  # Decky may insert these before %command%. The game's helper owns them.
+  while [[ $# -gt 1 ]]; do
+    case "$1" in
+      "$HOME"/.lsfg|'~/.lsfg'|'$HOME/.lsfg'|"$HOME"/.local/bin/mako-run|"$HOME"/.local/bin/mako-launch|'~/.local/bin/mako-run'|'~/.local/bin/mako-launch'|'$HOME/.local/bin/mako-run'|'$HOME/.local/bin/mako-launch') shift ;;
+      *) break ;;
+    esac
+  done
+  args=("$@")
+  # Keep Steam's ownership of the process tree so Gamescope associates
+  # Electron, the game and the returning launcher with this shortcut.
+  rt="$STEAM_COMPAT_CLIENT_INSTALL_PATH/steamrt64"
+  # Steam may expand ~/.steam/steam rather than ~/.local/share/Steam.
+  if [[ $# -ge 9 && ( $1 == "$rt/steam-launch-wrapper" || ( $1 == /* && $1 -ef "$rt/steam-launch-wrapper" ) ) &&
+        $2 == --oom-score-adjust && $3 =~ ^-?[0-9]+$ && $4 == -- &&
+        ( $5 == "$rt/reaper" || ( $5 == /* && $5 -ef "$rt/reaper" ) ) && $6 == SteamLaunch &&
+        $7 =~ ^AppId=[0-9]+$ && $8 == -- ]]; then
+    exec "${args[@]:0:8}" /bin/bash "$0" --steam-command "${args[@]:8}"
+  fi
+  selected=
+  selected_runtime=
+  for ((i=0; i<$#-1; i++)); do
+    case "${args[i]}" in
+      /*/SteamLinuxRuntime_*/_v2-entry-point)
+        selected_runtime=${args[i]} ;;
+      /*/proton)
+        [[ -z $selected && $((i+3)) == $# ]] || fail_selection
+        case "${args[i+1]}" in run|waitforexitandrun) ;; *) fail_selection ;; esac
+        selected=${args[i]} ;;
+    esac
+  done
+  if [[ -n $selected ]]; then
+    [[ -f $selected && -x $selected && -s $selected ]] || fail_selection
+    export POE_PROTON_PATH="$selected"
+    if [[ -n $selected_runtime ]]; then
+      [[ -f $selected_runtime && -x $selected_runtime && -s $selected_runtime ]] || fail_selection
+      slr_entry=$selected_runtime
+    fi
+  elif [[ $# -gt 1 && ( ${args[$#-2]} == waitforexitandrun || ${args[$#-2]} == run ) ]]; then
+    fail_selection
+  fi
+  export POE_PROTON_PINNED=1
+  set --
+fi'''
 
 
 def shortcuts(data):
@@ -131,7 +186,20 @@ class Manager:
         exe = entry.get('Exe', '').strip('"')
         try: args = shlex.split(entry.get('LaunchOptions', ''))
         except ValueError: return False
-        return exe in ['/bin/bash', '/usr/bin/bash', str(self.wrapper)] and (exe == str(self.wrapper) or args == [str(self.wrapper)])
+        return exe == str(self.wrapper) or (exe in ['/bin/bash', '/usr/bin/bash'] and
+            (args == [str(self.wrapper)] or self._steam_args_match(args)))
+
+    def _steam_args_match(self, args):
+        expected = self._steam_args()
+        if args[:3] != expected[:3] or args[-1:] != expected[-1:]:
+            return False
+        names = ('.lsfg', '.local/bin/mako-run', '.local/bin/mako-launch')
+        allowed = {str(self.home / name) for name in names}
+        allowed.update(root + '/' + name for root in ('~', '$HOME') for name in names)
+        return all(token in allowed for token in args[3:-1])
+
+    def _steam_args(self):
+        return ['/bin/bash', str(self.wrapper), '--steam-command', '%command%']
 
     def ensure_stopped(self):
         try:
@@ -193,25 +261,19 @@ class Manager:
             'export STEAM_COMPAT_DATA_PATH="$base/compatdata"',
             'export POE_PROTON_PATH=' + q(str(proton)),
             'export POE_LAUNCHER_BASE="$base"',
+            'slr_entry=' + q(str(runtime)),
+            STEAM_SELECTION,
             'mkdir -p -- "$STEAM_COMPAT_DATA_PATH"',
             'export ENABLE_GAMESCOPE_WSI=0', 'export DISABLE_LSFGVK=1',
             'export DISABLE_LSFGVK_EXPERIMENTAL=1', 'export DISABLE_MAKO=1',
             'unset ENABLE_MAKO LSFGVK_PROFILE MAKO_PROFILE',
             'python3 "$base/launcher_updater.py" --base "$base" --apply-only >> "$base/launcher-update.log" 2>&1 || true',
-            'if [ -f "$base/launcher/resources/gamepad_bridge.py" ] && pad_dir=$(mktemp -d "$base/.gamepad-XXXXXX"); then',
-            '  export POE_GAMEPAD_STATE="$pad_dir/state.json"',
-            '  python3 "$base/launcher/resources/gamepad_bridge.py" "$POE_GAMEPAD_STATE" &',
-            '  pad_pid=$!',
-            '  trap \'kill "$pad_pid" 2>/dev/null || true; wait "$pad_pid" 2>/dev/null || true; rm -f -- "$POE_GAMEPAD_STATE" "$pad_dir/state.tmp"; rmdir -- "$pad_dir"\' EXIT',
-            'fi',
+            GAMEPAD_WRAPPER.rstrip(),
             'while true; do',
             '  launcher_status=0',
             # An update or rollback can replace the resources between iterations.
-            '  poe_run=()',
-            '  if [ -f "$base/launcher/resources/launch_memory.py" ]; then',
-            '    poe_run=(python3 -I -S "$base/launcher/resources/launch_memory.py" launcher)',
-            '  fi',
-            '  ' + q(str(runtime)) + ' --verb=run -- "${poe_run[@]}" "$POE_PROTON_PATH" run ' +
+            MEMORY_WRAPPER.rstrip(),
+            '  "$slr_entry" --verb=run -- "${poe_run[@]}" "$POE_PROTON_PATH" run ' +
             q(str(self.app / 'POE2 Unofficial Launcher.exe')) + ' "$@" >> "$base/launcher.log" 2>&1 || launcher_status=$?',
             '  if [ ! -f "$base/launcher-update-restart.flag" ]; then exit "$launcher_status"; fi',
             '  rm -- "$base/launcher-update-restart.flag"',
@@ -360,13 +422,22 @@ class Manager:
         finally:
             if cleanup and staging.exists(): self._remove_directory(staging)
         reply = self.install_reply({'appid': existing})
+        if existing is not None:
+            # Rebuild only recognized Decky prefixes, never copy shell text.
+            entry = next((e for e in entries if e.get('appid') == existing), {})
+            try:
+                args = shlex.split(entry.get('LaunchOptions', ''))
+            except ValueError:
+                args = []
+            if self._steam_args_match(args):
+                reply['options'] = shlex.join(args)
         if existing is None:
             reply['occupiedIds'] = [e['appid'] for e in entries if type(e.get('appid')) is int]
         return reply
 
     def install_reply(self, record):
         return {'ok': True, 'name': NAME, 'existing': record.get('appid'),
-                'exe': '/bin/bash', 'options': shlex.quote(str(self.wrapper)),
+                'exe': '/bin/bash', 'options': shlex.join(self._steam_args()),
                 'home': '"' + str(self.base) + '"', 'icon': str(self.base / 'artwork/icon.png')}
 
     @with_update_lock
@@ -384,6 +455,7 @@ class Manager:
         # absent or half-written shortcut, or discard the previous runtime yet.
         if (current is None or targets[0].get('AppName') != NAME
                 or targets[0].get('Exe', '').strip('"') not in ('/bin/bash', '/usr/bin/bash')
+                or not self._steam_args_match(shlex.split(targets[0].get('LaunchOptions', '')))
                 or targets[0].get('StartDir', '').strip('"') != str(self.base)):
             return {'ok': False, 'pending': True, 'error': 'Steam 바로가기 저장을 확인하지 못했습니다. Steam을 다시 시작하고 런처 설치/복구를 눌러 주세요.'}
         previous = self.base / '.launcher-previous'

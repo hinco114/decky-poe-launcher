@@ -338,6 +338,7 @@ export class LogWatcher implements IService {
               startupTime,
               timestamp: Date.now(),
             });
+            this.context.onClientReady?.(this.currentPid);
             // No further patch events are needed during gameplay.
             this.resetMonitor();
             return;
@@ -348,6 +349,7 @@ export class LogWatcher implements IService {
         // the full session for a genuine startup or later patch activity.
         // A synthetic startup event could close a scheduled patch client.
         if (this.enteredArea && !this.pendingLine) {
+          if (this.currentPid) this.context.onClientReady?.(this.currentPid);
           this.resetMonitor();
           return;
         }

@@ -1,3 +1,5 @@
+import { sleepDirectory, handoff, resumeReports } from "./game/game-handoff";
+import { playingClient } from "./game/report-session";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -88,7 +90,7 @@ import { changelogService } from "./services/ChangelogService";
 import { GameVersionScanner } from "./services/GameVersionScanner";
 import { newsService } from "./services/NewsService";
 import { PatchManager, previewPatchBackup } from "./services/PatchManager";
-import { migratePortableLauncherWrapper } from "./services/PortableLauncherUpdater";
+import { migratePortableLauncherWrapper, portableUpdateBusy } from "./services/PortableLauncherUpdater";
 import {
   getPatchReservationService,
   getProcessWatcher,
@@ -1887,6 +1889,37 @@ const ensureGameWindow = (options?: { service: string }) => {
   return gameWindow!;
 };
 
+const sleepDir = sleepDirectory();
+const returnedAt = Number(process.env.POE_RETURN);
+const returnedFromGame = !!sleepDir && Number.isSafeInteger(returnedAt) && returnedAt > 0;
+let confirmedClient: number | undefined;
+let handingOff = false;
+
+async function tryGameHandoff() {
+  const pid = confirmedClient;
+  if (!pid || handingOff || !sleepDir || !app.isPackaged || !isWineEnvironment() ||
+      !gameUi.sleeping || playingClient() !== pid) return;
+  handingOff = true;
+  try {
+    const safe = () => gameUi.sleeping && !mainWindow && confirmedClient === pid &&
+      !sendingReport && !validationModeActive && !logoutPending && !portableUpdateBusy() &&
+      !isGraphicsChangePending() && !isGameSetupActive() &&
+      !PatchManager.forContext(context).active && !(getConfig() as AppConfig).patchReservations?.length &&
+      BrowserWindow.getAllWindows().length === 0;
+    if (!safe()) return;
+    await Promise.all([session.defaultSession, session.fromPartition(PARTITIONS.KAKAO)]
+      .map(s => s.cookies.flushStore()));
+    await handoff(sleepDir, pid, safe, () => {
+      logger.log("[Memory] Game pinned by Steam helper, quitting Electron");
+      app.quit();
+    });
+  } catch {
+    logger.warn("[Memory] Keeping idle launcher for this session");
+  } finally {
+    handingOff = false;
+  }
+}
+
 const gameUi = new GameUi({
   current: () => mainWindow,
   quitting: () => isQuitting,
@@ -1914,6 +1947,10 @@ function isLauncherBusy() {
 }
 
 const context: AppContext = {
+  onClientReady(pid) {
+    confirmedClient = pid;
+    void tryGameHandoff();
+  },
   isLauncherBusy,
   mainWindow: null,
   gameUi: isWineEnvironment() ? gameUi : undefined,
@@ -2460,6 +2497,7 @@ function buildMainWindow(restored: boolean) {
     if (gameUi.sleeping) {
       logger.log("[Memory] Released launcher UI during gameplay");
       themeCacheManager.releaseResolvedThemes();
+      void tryGameHandoff();
       void releaseIdleHeap(() =>
         gameUi.sleeping && mainWindow === null && !sendingReport &&
         BrowserWindow.getAllWindows().length === 0,
@@ -2474,7 +2512,7 @@ function buildMainWindow(restored: boolean) {
 // Only first launch sets up services, IPC and sessions. In-game UI restoration
 // must never create a second process watcher, scheduler or log listener.
 async function createWindow() {
-  const win = buildMainWindow(false);
+  const win = buildMainWindow(returnedFromGame);
   trayManager.init(context, () => gameUi.restore());
   screen.on("display-metrics-changed", () => {
     applyIntelligentConstraints(mainWindow);
@@ -2562,7 +2600,7 @@ async function createWindow() {
   appContext.processWatcher = processWatcher;
   await checkAllGameStatuses();
 
-  if (win === mainWindow && !win.isDestroyed()) loadMainWindow(win, false);
+  if (win === mainWindow && !win.isDestroyed()) loadMainWindow(win, returnedFromGame);
 }
 
 function loadMainWindow(win: BrowserWindow, restored: boolean) {
@@ -3340,6 +3378,11 @@ ipcMain.handle("theme:sync-force", async () => {
 });
 
 app.whenReady().then(async () => {
+  if (gotTheLock && returnedFromGame && sleepDir) {
+    if (!(await resumeReports(sleepDir, returnedAt))) {
+      logger.warn("[Memory] Previous report state unavailable");
+    }
+  }
   migratePortableLauncherWrapper();
   // Register Font IPC Handlers early to avoid race conditions
   FontIpcHandler.register();
@@ -3383,7 +3426,7 @@ app.whenReady().then(async () => {
 
   // Both fresh installs and runtime-only upgrades enter here once. A restored
   // renderer or a second game launch never starts another installer.
-  if (app.isPackaged && isWineEnvironment() && process.env.POE_LAUNCHER_BASE?.startsWith("/")) {
+  if (!returnedFromGame && app.isPackaged && isWineEnvironment() && process.env.POE_LAUNCHER_BASE?.startsWith("/")) {
     try {
       const result = await ensureOfficialStarter(app.getPath("temp"), assertPoeStopped);
       logger.log("[DesignatedPC] Official starter " + result);

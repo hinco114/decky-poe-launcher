@@ -2,6 +2,7 @@ from pathlib import Path, PurePosixPath
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import struct
 import subprocess
@@ -26,6 +27,43 @@ def vdf(entries):
 
 
 class Tests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash")
+    def test_steam_reaper_preserved_before_proton_selection(self):
+        from manager import STEAM_SELECTION
+        # Substitute a shell function for exec to inspect the exact forwarding.
+        body = 'exec() { printf "%s\\n" "$@"; exit; }\n' + STEAM_SELECTION
+        prefix = ['/steam/steamrt64/steam-launch-wrapper', '--oom-score-adjust',
+                  '900', '--', '/steam/steamrt64/reaper', 'SteamLaunch',
+                  'AppId=4266719378', '--']
+        for tail in (['/bin/bash'], ['/tools/Proton-GE Latest/proton', 'waitforexitandrun', '/bin/bash']):
+            result = subprocess.run(['bash', '-c', body, 'launch script', '--steam-command',
+                                     '~/.lsfg', '~/.local/bin/mako-run', *prefix, *tail], check=True, text=True, capture_output=True,
+                                    env=dict(os.environ, STEAM_COMPAT_CLIENT_INSTALL_PATH='/steam'))
+            self.assertEqual(result.stdout.splitlines(), prefix + [
+                '/bin/bash', 'launch script', '--steam-command', *tail])
+
+    def test_repair_keeps_recognized_decky_prefixes_once(self):
+        m = self.manager
+        m.prepare_install('123')
+        self.register()
+        entry = self.registered_entry()
+        args = m._steam_args()
+        options = args[:-1] + ['~/.lsfg', '$HOME/.local/bin/mako-run', args[-1]]
+        entry['LaunchOptions'] = shlex.join(options)
+        self.entries([entry])
+        for _ in range(2):
+            result = m.prepare_install('123')
+            self.assertEqual(shlex.split(result['options']), options)
+            self.assertTrue(m.finish_install('123', entry['appid'])['ok'])
+
+    def test_decky_wrapper_shortcut(self):
+        import shlex
+        args = self.manager._steam_args()
+        for token in ('~/.lsfg', str(self.home / '.local/bin/mako-run'), 'unknown'):
+            options = shlex.join(args[:-1] + [token, args[-1]])
+            self.assertEqual(self.manager.matches({'Exe': '/bin/bash', 'LaunchOptions': options}),
+                             token != 'unknown')
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -252,6 +290,9 @@ class Tests(unittest.TestCase):
         legacy.mkdir(parents=True); (legacy / 'POE2 Unofficial Launcher.exe').write_text('old')
         self.entries([{'appid':0x90000002,'Exe':'/bin/bash','LaunchOptions':'"'+str(self.manager.wrapper)+'"'}])
         self.assertEqual(self.manager.prepare_install('123')['existing'], 0x90000002)
+        self.assertTrue(self.manager.finish_install('123', 0x90000002)['pending'])
+        self.assertEqual(shlex.split(self.registered_entry()['LaunchOptions']),
+                         ['/bin/bash', str(self.manager.wrapper), '--steam-command', '%command%'])
         self.register(0x90000002)
         self.entries([])
         self.manager.finish_remove('123', 0x90000002)
@@ -400,6 +441,57 @@ sniper() {
         self.assertFalse(self.manager.installation_dependencies('123')['dependencies'][0]['installed'])
         manifest.write_text('"StateFlags" "4"')
         self.assertTrue(self.manager.installation_dependencies('123')['dependencies'][0]['installed'])
+
+    @unittest.skipUnless(shutil.which('bash'), 'requires Bash')
+    def test_steam_proton_selection(self):
+        m = self.manager
+        m.base = PurePosixPath("deck's files")
+        m.app = m.base / 'launcher'
+        m.wrapper = m.base / 'launch-poe2.sh'
+        m.steam = PurePosixPath('Steam Library')
+        resources = self.home / m.app / 'resources'
+        resources.mkdir(parents=True)
+        (resources / 'launch_memory.py').touch()
+        (self.home / m.wrapper).write_text("python3() { :; }\n" +
+            m._wrapper('Proton 10.0/proton', 'sniper'))
+        setup = r"""
+set -e
+root="$PWD/Steam tools"
+tool="$root/$1/proton"
+runtime="$root/SteamLinuxRuntime_sniper/_v2-entry-point"
+mkdir -p "$(dirname "$tool")" "$(dirname "$runtime")"
+printf '#!/bin/bash\nexit 99\n' > "$tool"
+printf '#!/bin/bash\nprintf "runtime\\n"\nprintf "%%s\\n" "$POE_PROTON_PATH" "$STEAM_COMPAT_DATA_PATH" "$POE_PROTON_PINNED" "$@"\n' > "$runtime"
+chmod +x "$tool" "$runtime"
+sniper() { printf 'sniper\n'; "$runtime" "$@"; }
+export -f sniper
+export runtime
+case "$2" in
+  native) set -- /bin/bash ;;
+  missing) set -- "$root/absent/proton" run /bin/bash ;;
+  foreign) set -- "$tool" run /other/app ;;
+  forced) set -- "$runtime" --verb=waitforexitandrun -- "$tool" waitforexitandrun /bin/bash ;;
+esac
+printf '%s\n' "$tool"
+""" + m.install_reply({})['options'].replace('/bin/bash ', 'bash ', 1).replace('%command%', '"$@"')
+        log = self.home / m.base / 'launcher.log'
+        for version, mode in [('GE-Proton10-22','forced'), ('DWProton-11.0-19','forced'),
+                              ("CachyOS-11.0-20261203-slr","forced"), ("Deck's $HOME","forced"),
+                              ('GE-Proton','native'), ('GE-Proton','missing'), ('GE-Proton','foreign')]:
+            with self.subTest(version=version, mode=mode):
+                log.unlink(missing_ok=True)
+                result = subprocess.run(['bash','-s','--',version,mode], cwd=self.home, input=setup,
+                                        text=True, capture_output=True, timeout=10)
+                if mode in ('missing','foreign'):
+                    self.assertEqual(result.returncode, 64, result.stderr)
+                    self.assertNotIn('runtime', log.read_text())
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                proton = result.stdout.strip() if mode == 'forced' else 'Proton 10.0/proton'
+                self.assertEqual(log.read_text().splitlines(), (['sniper'] if mode == 'native' else []) +
+                    ['runtime', proton, str(m.base / 'compatdata'), '1', '--verb=run', '--',
+                     'python3', '-I', '-S', str(m.app / 'resources/launch_memory.py'), 'launcher',
+                     proton, 'run', str(m.app / 'POE2 Unofficial Launcher.exe')])
 
     def test_tools_on_another_library_are_used_in_wrapper(self):
         (self.manager.steam / 'steamapps/common/Proton 10.0/proton').unlink()

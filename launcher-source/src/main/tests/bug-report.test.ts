@@ -369,7 +369,8 @@ it("isolates launches and only reports the approved settings", async () => {
     const result = await collectReport("test", { activeGame: "POE2" }, dir, []);
     expect(result).toContain("current failure");
     expect(result).toContain("MAKO / FSR ON");
-    expect(result).toContain("target_fps=90");
+    expect(result).not.toContain("target_fps=90");
+    expect(result).toContain("플러그인 프로필");
     expect(result).toContain("파일 방식 요청 (--no-lmdb)");
     expect(result).not.toMatch(/old failure|Alice|password|hidden/);
     await beginReportRun(dir, "POE2", "Kakao");
@@ -574,4 +575,11 @@ it("pins both LMDB errors and patch permissions before noisy recent warnings", a
   expect(r).toContain("Patch failed: D3D12Core.dll Access denied");
   expect(r).not.toContain("Alice");
   expect(r.length).toBeLessThanOrEqual(4096);
+});
+
+it("reports legacy LSFG only when the launcher has no explicit selection", async () => {
+  for (const [frameGenerationMode, expected] of [["", "LSFG-VK"], ["off", "OFF"], ["mako", "MAKO"]]) {
+    const report = await collectReport("test", { frameGenerationMode, lsfgEnabled: true }, null, []);
+    expect(report).toContain("현재 선택 " + expected + " / FSR");
+  }
 });

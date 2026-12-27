@@ -585,34 +585,20 @@ export const SETTINGS_CONFIG: SettingsCategory[] = [
       },
       {
         id: "perf_lsfg",
-        title: "Lossless Scaling 프레임 생성 (스팀덱)",
+        title: "프레임 생성 (Decky)",
         items: [
           {
             id: "frameGenerationMode",
             type: "radio",
             label: "프레임 생성 엔진",
             description:
-              "카카오 POE1·POE2에서 MAKO를 켜면 렌더러가 DirectX 12로 변경됩니다. 엔진 변경 후 게임을 다시 실행하세요.",
+              "카카오 POE1·POE2에서 MAKO를 켜면 렌더러가 DirectX 12로 변경됩니다. 배율과 세부 설정은 각 Decky 플러그인의 POE2 Launcher 프로필에서 변경한 뒤 게임을 다시 실행하세요.",
             options: [
               { label: "기존 LSFG-VK 설정 사용", value: "" },
               { label: "OFF", value: "off" },
               { label: "LSFG-VK", value: "lsfg" },
               { label: "MAKO", value: "mako" },
             ],
-          },
-          {
-            id: "lsfgMultiplier",
-            type: "radio",
-            label: "프레임 배율",
-            options: [
-              { label: "2배 (권장)", value: "2" },
-              { label: "3배", value: "3" },
-              { label: "4배", value: "4" },
-            ],
-            icon: "speed",
-            onChangeListener: (val, { showToast }) => {
-              showToast(`[lsfg 프레임 배율] ${val}배 — 게임 재실행 시 적용`);
-            },
           },
         ],
       },

@@ -355,7 +355,6 @@ const launchKakaoGameDirectImpl = async (
       isGraphicsChangePending() ||
       latest.frameGenerationMode !== config.frameGenerationMode ||
       latest.lsfgEnabled !== config.lsfgEnabled ||
-      latest.lsfgMultiplier !== config.lsfgMultiplier ||
       (gameId === "POE2" && latest.fsrLiteEnabled !== config.fsrLiteEnabled)
     ) {
       prep.problem("그래픽 설정 변경이 진행 중입니다", "EBUSY");
@@ -577,6 +576,8 @@ const launchKakaoGameDirectImpl = async (
   try {
     child = spawn(command, args, {
       cwd: installPath,
+      // Keep direct Wine children out of Node's kill-on-exit job.
+      ...(process.env.POE_SLEEP_DIR && !patchOnly ? { detached: true } : {}),
       stdio: "ignore",
       env: frameGeneration.env,
     });
@@ -614,7 +615,7 @@ const launchKakaoGameDirectImpl = async (
     gameId,
     "Kakao",
     frameGeneration.env,
-    frameGeneration.reportProfile,
+    frameGeneration.engine,
     frameGeneration.helper,
     patchOnly ? "normal" : trial,
     cacheArgs.length > 0,

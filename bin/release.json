@@ -1,8 +1,11 @@
 {
-  "version": "1.4.2-sd.44",
-  "build": 28,
-  "sha256": "7459bbc279ae28ad6deee5241479899b2923ccf092ebdc047bd9189702db36d9",
+  "version": "1.4.2-sd.45",
+  "build": 29,
+  "sha256": "9390fbed1f7dd6faf062250b978a90b3fe041e727b2b372092e8e93eb1a86802",
   "features": [
+    "Electron exit and automatic return during gameplay",
+    "Steam-selected Proton for launcher and game",
+    "Use Decky frame generation profiles",
     "LSFG-VK / MAKO mutually exclusive",
     "FSR 4.1.2 INT8 Lite + OptiScaler 0.9.5",
     "FSR Lite selects DirectX 12 before game launch",
