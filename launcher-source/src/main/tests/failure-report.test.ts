@@ -35,6 +35,12 @@ it("separates games, stages and strips personal data", () => {
   expect(report).not.toMatch(/private|secret/);
   expect(lastFailures("POE2", "Kakao", null)).toBe("");
 });
+it("reports a settings conflict without revealing the recovery path", () => {
+  failed("그래픽 설정", new Error("게임 설정 파일이 변경되었습니다.\n/home/PrivateName/file"), "private-test");
+  const text = lastFailures("POE2", "GGG", "private-test");
+  expect(text).toContain("게임 설정 파일 변경 충돌");
+  expect(text).not.toContain("PrivateName");
+});
 it("distinguishes generic destination failures from known causes", () => {
   expect(
     logFindings(
@@ -46,6 +52,17 @@ it("distinguishes generic destination failures from known causes", () => {
   expect(logFindings("error 320")).toBe("");
   expect(logFindings("DXGI_ERROR_DEVICE_REMOVED")).toContain("그래픽 장치");
   expect(logFindings("EACCES")).toContain("접근 거부");
+});
+it("prioritizes an actual Present deadlock over unrelated warnings without blaming a plugin", () => {
+  const event = "[CRIT Client 236] Deadlock detected with timeout 15000ms; running graph nodes: Present";
+  const text = logFindings([
+    event, "[WARN Client 7] [TEXTURE] Insufficient VRAM", "EIO", "EACCES", "ENOENT",
+  ].join("\n"));
+  expect(text).toMatch(/^화면 출력 교착 \(Present\)/);
+  expect(text).not.toMatch(/MAKO|FSR/);
+  expect(logFindings("[WARN Client 7] [TEXTURE] Insufficient VRAM")).toBe("그래픽 메모리 부족 경고");
+  expect(logFindings("[INFO Client 8] #Someone: " + event)).toBe("");
+  expect(logFindings("Present timeout 15000ms")).toBe("");
 });
 it("preserves game files and leaves no probe", async () => {
   const dir = await fs.mkdtemp(path.join(tmpdir(), "poetest-"));

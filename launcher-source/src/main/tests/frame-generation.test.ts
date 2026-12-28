@@ -81,3 +81,17 @@ it("uses the unsigned shortcut ID when Steam exposes only a signed 32-bit app ID
     expect(env.SteamAppId).toBe("2729178474");
   }
 });
+it.each(["-1", "4294967295"])("skips reserved app ID %s and falls back to the compatibility ID", (sentinel) => {
+  const env = createFrameGenerationEnvironment(
+    { SteamAppId: sentinel, STEAM_COMPAT_APP_ID: "-2147483648" },
+    { ...DEFAULT_CONFIG, frameGenerationMode: "mako" },
+  );
+  expect(env.SteamAppId).toBe("2147483648");
+});
+it("skips a reserved shortcut GameID without dropping a valid AppID", () => {
+  const env = createFrameGenerationEnvironment(
+    { SteamGameId: String((0xffffffffn << 32n) | 0x02000000n), SteamAppId: "-2" },
+    { ...DEFAULT_CONFIG, frameGenerationMode: "lsfg" },
+  );
+  expect(env.SteamAppId).toBe("4294967294");
+});

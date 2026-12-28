@@ -269,6 +269,9 @@ export const GameProcessStopHandler: EventHandler<ProcessEvent> = {
       const kakao = processName.endsWith("_kg.exe");
       const game = kakao ? getKakaoGameId(event) : inferGggGameId(event);
       if (game) observeClient(game, kakao ? "Kakao" : "GGG", event.payload.pid, false);
+      // Drop old readiness before Wine can reuse this PID. The main process
+      // can now see the remaining client if the bootstrap overlapped it.
+      context.onClientStopped?.(event.payload.pid);
     }
     clearTimeout(releaseTimers.get(event.payload.pid));
     releaseTimers.delete(event.payload.pid);

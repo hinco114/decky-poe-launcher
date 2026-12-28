@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   axiosGet: vi.fn(),
   isWine: vi.fn(() => false),
   portableCheck: vi.fn(),
+  portableDownload: vi.fn(),
   portableRestart: vi.fn(),
   axiosIsAxiosError: vi.fn(),
   logger: {
@@ -39,6 +40,7 @@ vi.mock("electron", () => ({
 vi.mock("../utils/wine", () => ({ isWineEnvironment: mocks.isWine }));
 vi.mock("../services/PortableLauncherUpdater", () => ({
   checkPortableLauncherUpdate: mocks.portableCheck,
+  downloadPortableLauncherUpdate: mocks.portableDownload,
   restartForPortableLauncherUpdate: mocks.portableRestart,
 }));
 
@@ -101,6 +103,31 @@ describe("UpdateHandler", () => {
     expect(mocks.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
   });
 
+  it.each(["automatic", "manual"] as const)(
+    "rechecks the sleeping launcher after a slow %s update settles, including offline failure",
+    async (mode) => {
+      mocks.isWine.mockReturnValue(true);
+      const { triggerUpdateCheck, UpdateDownloadHandler } = await loadUpdateHandler();
+      const onPortableUpdateSettled = vi.fn();
+      let busy = false;
+      const launcher = { ...context, isLauncherBusy: () => busy, onPortableUpdateSettled };
+      let finish!: () => void;
+      const task = new Promise<void>((resolve, reject) => {
+        finish = () => mode === "automatic" ? resolve() : reject(new Error("offline"));
+      });
+      const method = mode === "automatic" ? mocks.portableCheck : mocks.portableDownload;
+      method.mockReturnValueOnce(task);
+      const running = mode === "automatic"
+        ? triggerUpdateCheck(launcher, true)
+        : UpdateDownloadHandler.handle({} as never, launcher);
+      busy = true;
+      expect(onPortableUpdateSettled).not.toHaveBeenCalled();
+      finish();
+      await running;
+      expect(onPortableUpdateSettled).toHaveBeenCalledOnce();
+    },
+  );
+
   it("blocks a manual retry when a game has already started", async () => {
     mocks.isWine.mockReturnValue(true);
     const { UpdateDownloadHandler } = await loadUpdateHandler();
@@ -119,7 +146,9 @@ describe("UpdateHandler", () => {
     mocks.isWine.mockReturnValue(true);
     const { triggerUpdateCheck, UpdateInstallHandler } = await loadUpdateHandler();
     const send = vi.fn();
+      const onPortableUpdateSettled = vi.fn();
     const launcher = {
+        onPortableUpdateSettled,
       mainWindow: { isDestroyed: () => false, webContents: { send } },
     } as unknown as AppContext;
     mocks.portableCheck.mockImplementationOnce(async (notify) => {
@@ -134,7 +163,9 @@ describe("UpdateHandler", () => {
       });
     }
     mocks.portableRestart.mockRejectedValueOnce(new Error("busy"));
+      onPortableUpdateSettled.mockClear();
     await UpdateInstallHandler.handle({} as never, launcher);
+      expect(onPortableUpdateSettled).toHaveBeenCalledOnce();
     expect(send).toHaveBeenLastCalledWith("update-status-change", {
       state: "error", message: "Error: busy", isSilent: false,
     });

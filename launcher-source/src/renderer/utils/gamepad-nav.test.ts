@@ -258,6 +258,55 @@ it("keeps Chromium input asleep through bridge startup and transient gaps", asyn
   }
 });
 
+it.each([true, false])("carries held A through a long bridge gap (browser pad present: %s)", async (connected) => {
+  vi.resetModules();
+  vi.useFakeTimers();
+  try {
+    const button = document.createElement("button");
+    document.body.append(button);
+    button.focus();
+    const launch = vi.fn();
+    button.onclick = launch;
+    vi.spyOn(button, "getBoundingClientRect").mockReturnValue(
+      { width: 100, height: 40 } as DOMRect,
+    );
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const held = { buttons: [true], axes: [0, 0] };
+    const pad = { connected, index: 0, buttons: [{ pressed: true }], axes: [0, 0] };
+    const browser = vi.fn(() => pad.connected ? [pad] : []);
+    const native = vi.fn().mockResolvedValue(held);
+    vi.stubGlobal("navigator", { getGamepads: browser });
+    vi.stubGlobal("electronAPI", { getNativeGamepad: native });
+    const { initGamepadNav } = await import("./gamepad-nav");
+    initGamepadNav();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(launch).toHaveBeenCalledTimes(1);
+    native.mockResolvedValue(null);
+    await vi.advanceTimersByTimeAsync(3200);
+    expect(browser).toHaveBeenCalled();
+    expect(launch).toHaveBeenCalledTimes(1);
+    native.mockResolvedValue(held);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(launch).toHaveBeenCalledTimes(1);
+    native.mockResolvedValue({ buttons: [false], axes: [0, 0] });
+    await vi.advanceTimersByTimeAsync(50);
+    pad.connected = true;
+    native.mockResolvedValue(null);
+    await vi.advanceTimersByTimeAsync(3200);
+    // A fresh press after a release should work on the first fallback sample.
+    expect(launch).toHaveBeenCalledTimes(2);
+    pad.connected = false;
+    window.dispatchEvent(Object.assign(new Event("gamepaddisconnected"), { gamepad: pad }));
+    await vi.advanceTimersByTimeAsync(50);
+    pad.connected = true;
+    window.dispatchEvent(new Event("gamepadconnected"));
+    await vi.advanceTimersByTimeAsync(50);
+    expect(launch).toHaveBeenCalledTimes(3);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("waits for a new A press on a recreated launcher after the game exits", async () => {
   const originalUrl = window.location.href;
   vi.resetModules();

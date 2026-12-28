@@ -14,7 +14,7 @@ import { describe, it, expect } from "vitest";
  * (gh-pages 리포 체크아웃 필요. 없으면 테스트는 skip 처리.)
  */
 
-const SAMPLE_DIR = path.resolve(
+const SAMPLE_DIR = process.env.POE_TEST_FONT_DIR || path.resolve(
   __dirname,
   "../../../../POE2-unofficial-launcher-gh-pages/fonts",
 );
@@ -98,19 +98,17 @@ describe.skipIf(!hasSamples)(
       },
     );
 
-    it("fonteditor-core write({type:'ttf'})는 OTF→TTF 글리프 변환을 깨뜨린다 (회귀 가드)", () => {
+    const pretendard = sampleFiles.find((p) =>
+      p.toLowerCase().endsWith("Pretendard-Regular.otf".toLowerCase()),
+    );
+    it.skipIf(!pretendard)("fonteditor-core write({type:'ttf'})는 OTF→TTF 글리프 변환을 깨뜨린다 (회귀 가드)", () => {
       // 배경: in-game 검증에서 Pretendard 한글이 거의 모두 빈 글리프로 표시됨.
       // 원인: fonteditor-core가 OTF 입력의 cmap/name은 보존하지만,
       //       write({type:'ttf'})의 CFF→glyf 변환이 한글 음절 대부분의 outline을 잃는다.
       // 이 테스트가 통과하는 한 OTF 입력은 OtfMutatorWorker(SFNT 바이트 패치) 경로를 써야 한다.
       // 미래에 fonteditor-core 업그레이드로 글리프가 보존되면 이 테스트가 실패하며,
       // 그 시점에 OTF/TTF 경로를 하나로 통합할지 재검토할 신호가 된다.
-      const otfFile = sampleFiles.find((p) =>
-        p.toLowerCase().endsWith("Pretendard-Regular.otf".toLowerCase()),
-      );
-      if (!otfFile) return;
-
-      const buf = fs.readFileSync(otfFile);
+      const buf = fs.readFileSync(pretendard!);
       const font = Font.create(buf, { type: "otf" });
 
       // write({type:'ttf'}) 결과를 다시 파싱

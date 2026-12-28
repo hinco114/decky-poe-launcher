@@ -435,7 +435,7 @@ function App() {
   }, [config.activeGame, isFontMigrationOpen, syncGameState]);
 
   useEffect(() => {
-    if (!isConfigLoaded || !window.electronAPI || gamePathModalState) return;
+    if (!isConfigLoaded || !window.electronAPI || gamePathModalState || selectionBusy) return;
 
     const serviceId = config.serviceChannel;
     const gameId = config.activeGame;
@@ -443,10 +443,11 @@ function App() {
     if (shownGamePathConflictKeysRef.current.has(contextKey)) return;
 
     let canceled = false;
-    window.electronAPI
-      .getGameInstallPathDiagnostics(serviceId, gameId)
+    selectedPathDiagnostics(serviceId, gameId)
       .then((diagnostics) => {
-        if (canceled) return;
+        // A game or channel change can still be waiting for the config IPC.
+        // Never let its previous conflict replace a newly opened path dialog.
+        if (canceled || selectionPending.current || changingPath.current) return;
 
         const hasUsablePath =
           diagnostics.config.verification === "valid" ||
@@ -483,6 +484,7 @@ function App() {
     config.serviceChannel,
     config.gameInstallPaths,
     gamePathModalState,
+    selectionBusy,
   ]);
 
   // Active Status Message State
@@ -1704,27 +1706,25 @@ function App() {
       errorMessage: undefined,
     };
     setGamePathModalState(request);
-    if (gamePathModalState.installError) {
-      // An earlier setup may have finished while the error was visible.
-      // Recheck only on a manual retry, never on a background timer.
-      try {
-        const latest = await selectedPathDiagnostics(serviceId, gameId);
-        if (latest.config.verification === "valid" || latest.registry.verification === "valid") {
-          setGamePathModalState((current) => current === request
-            ? { ...request, busy: false, installing: false, diagnostics: latest }
-            : current);
-          refreshPathStatus(gameId, serviceId);
-          return;
-        }
-      } catch {
+    // A setup can finish while this dialog or the folder picker is open.
+    // Recheck on each explicit install request, even after canceling a picker.
+    try {
+      const latest = await selectedPathDiagnostics(serviceId, gameId);
+      if (latest.config.verification === "valid" || latest.registry.verification === "valid") {
         setGamePathModalState((current) => current === request
-          ? {
-              ...request, busy: false, installing: false,
-              installError: "기존 설치 경로를 확인하지 못했습니다. 저장 장치 연결을 확인한 뒤 다시 시도해 주세요.",
-            }
+          ? { ...request, busy: false, installing: false, diagnostics: latest }
           : current);
+        refreshPathStatus(gameId, serviceId);
         return;
       }
+    } catch {
+      setGamePathModalState((current) => current === request
+        ? {
+            ...request, busy: false, installing: false,
+            installError: "기존 설치 경로를 확인하지 못했습니다. 저장 장치 연결을 확인한 뒤 다시 시도해 주세요.",
+          }
+        : current);
+      return;
     }
     let installError: string | undefined;
     try {

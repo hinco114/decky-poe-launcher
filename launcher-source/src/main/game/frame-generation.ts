@@ -31,13 +31,14 @@ function shortcutId(env: NodeJS.ProcessEnv) {
   if (id && /^\d{1,20}$/.test(id)) {
     const value = BigInt(id);
     const app = value >> 32n;
-    if ((value & 0xffffffffn) === 0x02000000n && app >= 0x80000000n && app <= 0xffffffffn)
+    if ((value & 0xffffffffn) === 0x02000000n && app >= 0x80000000n && app < 0xffffffffn)
       return String(app);
   }
   for (const raw of [env.SteamAppId, env.STEAM_COMPAT_APP_ID]) {
     if (!raw || !/^-?[1-9]\d{0,9}$/.test(raw)) continue;
     const value = Number(raw);
-    if (value >= -0x80000000 && value <= 0xffffffff) return String(value >>> 0);
+    // Steam's invalid ID is all ones in either signed or unsigned form.
+    if (value >= -0x80000000 && value !== -1 && value < 0xffffffff) return String(value >>> 0);
   }
 }
 

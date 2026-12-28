@@ -300,12 +300,24 @@ const pollGamepads = (): void => {
     : (navigator.getGamepads?.() ?? []);
   let anyConnected = false;
   const now = performance.now();
+  // The joystick bridge and Chromium expose the same controls under
+  // different indices. Transfer held buttons only on a source change.
+  // An empty browser poll is not evidence that the user released them.
+  const bridgeButtons = !nativePad ? prevPressed.get(-1) : undefined;
+  if (nativePad && prevPressed.size && !prevPressed.has(-1)) {
+    const held: boolean[] = [];
+    for (const buttons of prevPressed.values()) {
+      buttons.forEach((down, i) => { if (down) held[i] = true; });
+    }
+    prevPressed.clear();
+    prevPressed.set(-1, held);
+  }
 
   for (const pad of pads) {
     if (!pad || !pad.connected) continue;
     anyConnected = true;
 
-    const prev = prevPressed.get(pad.index) ?? [];
+    const prev = prevPressed.get(pad.index) ?? bridgeButtons ?? [];
     const pressed = pad.buttons.map((b) => b.pressed);
     // The bridge restarts with the current button levels. Treat the first
     // sample after gameplay as a baseline, not another press of Game Start.
@@ -357,7 +369,10 @@ const pollGamepads = (): void => {
     prevPressed.set(pad.index, pressed);
   }
 
-  if (anyConnected) resuming = false;
+  if (anyConnected) {
+    resuming = false;
+    if (bridgeButtons) prevPressed.delete(-1);
+  }
   // 마우스를 쓰기 시작하면 강조 표시를 끈다 (핸들러는 initGamepadNav에서 등록)
   rafId =
     anyConnected && !nativePad ? requestAnimationFrame(pollGamepads) : null;
@@ -417,7 +432,6 @@ export const initGamepadNav = (): void => {
         !document.hidden &&
         document.hasFocus()
       ) {
-        prevPressed.delete(-1);
         enableBrowser();
       }
     }

@@ -1,5 +1,3 @@
-import { sleepDirectory, handoff, resumeReports } from "./game/game-handoff";
-import { playingClient } from "./game/report-session";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -55,6 +53,7 @@ import {
   isGraphicsChangePending,
   withGraphicsSettingChange,
 } from "./game/fsr-lite";
+import { sleepDirectory, handoff, resumeReports } from "./game/game-handoff";
 import {
   GAME_INSTALL_STATUS_CONTEXTS,
   reconcileGameInstallStatus,
@@ -71,6 +70,7 @@ import {
 import { GameUi, loadLauncherPage, releaseHiddenLaunchWindows, startInTray } from "./game/launch-memory";
 import { ensureOfficialStarter } from "./game/official-starter";
 import { pendingOpti, selectOpti } from "./game/opti-diagnostics";
+import { playingClient } from "./game/report-session";
 import { registerGameStatusIpc } from "./ipc/game-status-ipc";
 import {
   archiveAutomationDumpSession,
@@ -1947,9 +1947,18 @@ function isLauncherBusy() {
 }
 
 const context: AppContext = {
+  // A slow manifest or download may outlive both client-ready and UI release.
+  // Retry once at completion, using the live PID and all normal handoff guards.
+  onPortableUpdateSettled() {
+    if (gameUi.sleeping) void tryGameHandoff();
+  },
   onClientReady(pid) {
     confirmedClient = pid;
     void tryGameHandoff();
+  },
+  onClientStopped(pid) {
+    if (confirmedClient === pid) confirmedClient = undefined;
+    else if (confirmedClient && gameUi.sleeping) void tryGameHandoff();
   },
   isLauncherBusy,
   mainWindow: null,

@@ -20,6 +20,9 @@ const ServiceChannelSelector: React.FC<ServiceChannelSelectorProps> = ({
   onSettingsClick,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
+  // An asynchronous launch or path dialog can interrupt controller input
+  // without a mousedown. Don't restore that stale menu on unlock.
+  if (disabled && isOpen) setIsOpen(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const dismiss = () => {

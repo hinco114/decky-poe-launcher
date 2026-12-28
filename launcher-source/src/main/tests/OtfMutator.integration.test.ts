@@ -18,19 +18,17 @@ import { mutateOtfSfnt } from "../workers/otfMutator";
  * 샘플 폰트 경로 없으면 skip (CI는 launcher 리포만 체크아웃하므로).
  */
 
-const SAMPLE_DIR = path.resolve(
+const SAMPLE_DIR = process.env.POE_TEST_FONT_DIR || path.resolve(
   __dirname,
   "../../../../POE2-unofficial-launcher-gh-pages/fonts",
 );
 const hasSamples = fs.existsSync(SAMPLE_DIR);
 
 describe.skipIf(!hasSamples)("OtfMutator — SFNT 변조기", () => {
-  const samplePath = (name: string) => path.join(SAMPLE_DIR, name);
+  const src = path.join(SAMPLE_DIR, "Pretendard-Regular.otf");
+  const withPretendard = it.skipIf(!fs.existsSync(src));
 
-  it("Pretendard.otf(upm=2048)를 Noto Sans CJK TC Book으로 변조: 이름/메트릭/한글 글리프 보존", () => {
-    const src = samplePath("Pretendard-Regular.otf");
-    if (!fs.existsSync(src)) return;
-
+  withPretendard("Pretendard.otf(upm=2048)를 Noto Sans CJK TC Book으로 변조: 이름/메트릭/한글 글리프 보존", () => {
     const rule = FONT_MUTATION_DEFINITIONS["Noto Sans CJK TC Book"];
     const out = mutateOtfSfnt(fs.readFileSync(src), rule, 100);
 
@@ -72,10 +70,7 @@ describe.skipIf(!hasSamples)("OtfMutator — SFNT 변조기", () => {
     expect(re["OS/2"].fsSelection).toBe(rule.metrics!.fsSelection);
   });
 
-  it("동일 입력을 Spoqa Han Sans Neo로 변조: 이름·메트릭 분리 검증", () => {
-    const src = samplePath("Pretendard-Regular.otf");
-    if (!fs.existsSync(src)) return;
-
+  withPretendard("동일 입력을 Spoqa Han Sans Neo로 변조: 이름·메트릭 분리 검증", () => {
     const rule = FONT_MUTATION_DEFINITIONS["Spoqa Han Sans Neo Regular"];
     const out = mutateOtfSfnt(fs.readFileSync(src), rule, 100);
     const re = Font.create(out, { type: "otf" }).get();
@@ -86,22 +81,16 @@ describe.skipIf(!hasSamples)("OtfMutator — SFNT 변조기", () => {
     expect(re["OS/2"].fsSelection).toBe(192);
   });
 
-  it("TTF(non-OTTO) 입력은 거부한다", () => {
-    const ttfPath = fs
-      .readdirSync(SAMPLE_DIR)
-      .find((f) => f.toLowerCase().endsWith(".ttf"));
-    if (!ttfPath) return;
-
+  const ttfPath = (hasSamples ? fs.readdirSync(SAMPLE_DIR) : [])
+    .find((f) => f.toLowerCase().endsWith(".ttf"));
+  it.skipIf(!ttfPath)("TTF(non-OTTO) 입력은 거부한다", () => {
     const rule = FONT_MUTATION_DEFINITIONS["Noto Sans CJK TC Book"];
     expect(() =>
-      mutateOtfSfnt(fs.readFileSync(samplePath(ttfPath)), rule, 100),
+      mutateOtfSfnt(fs.readFileSync(path.join(SAMPLE_DIR, ttfPath!)), rule, 100),
     ).toThrow(/OTTO/);
   });
 
-  it("scale=150 적용 시 hhea/winAscent가 (100/150) 비율로 줄어든다", () => {
-    const src = samplePath("Pretendard-Regular.otf");
-    if (!fs.existsSync(src)) return;
-
+  withPretendard("scale=150 적용 시 hhea/winAscent가 (100/150) 비율로 줄어든다", () => {
     const rule = FONT_MUTATION_DEFINITIONS["Noto Sans CJK TC Book"];
     const out100 = mutateOtfSfnt(fs.readFileSync(src), rule, 100);
     const out150 = mutateOtfSfnt(fs.readFileSync(src), rule, 150);

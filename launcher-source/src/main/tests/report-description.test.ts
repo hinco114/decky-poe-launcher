@@ -39,6 +39,9 @@ it.each([
   "OTP 번호는: 123456",
   "PIN 3388",
   "verification code is 123456",
+  "Auth code: 123456",
+  "auth_code=Mint123",
+  "０１０-３２１０-５６７８",
   "2FA code: 123456",
   "닉네임 민트",
   "실명: 민트",
@@ -64,7 +67,7 @@ it.each([
   expect(output).toContain("오류 10054");
   expect(output).toContain("[…]");
   expect(output).not.toMatch(
-    /Cedar|Mint|민트|example|eth0|21276|abcd|192\.0|5678|123|456|3388/i,
+    /Cedar|Mint|민트|example|eth0|21276|abcd|192\.0|5678|123|456|3388|５６７８/i,
   );
   expect(output).not.toContain(value);
 });

@@ -22,7 +22,10 @@ class LauncherLayoutTests(unittest.TestCase):
             with ZipFile(source) as archive:
                 original = archive.read(LAUNCHER)
         aligned = page_aligned_launcher(original)
-        self.assertGreater(len(aligned), len(original))
+        # The release ZIP already contains the converted runtime. A raw
+        # electron-builder executable must still exercise the conversion.
+        if source.suffix.lower() == ".exe" or aligned is not original:
+            self.assertGreater(len(aligned), len(original))
         self.assertIs(page_aligned_launcher(aligned), aligned)
         pe, = struct.unpack_from("<I", original, 60)
         count, = struct.unpack_from("<H", original, pe + 6)
@@ -35,6 +38,7 @@ class LauncherLayoutTests(unittest.TestCase):
         debug, = struct.unpack_from("<I", original, opt + 112 + 48)
         old, new = memoryview(original), memoryview(aligned)
         checked_debug = False
+        cursor = 4096
         for i in range(count):
             pos = table + 40 * i
             self.assertEqual(old[pos:pos + 16], new[pos:pos + 16])
@@ -42,6 +46,9 @@ class LauncherLayoutTests(unittest.TestCase):
             rva, size, before = struct.unpack_from("<III", old, pos + 12)
             padded, after = struct.unpack_from("<II", new, pos + 16)
             self.assertEqual((padded % 4096, after % 4096), (0, 0))
+            self.assertEqual(after, cursor)
+            self.assertGreater(padded, 0)
+            cursor += padded
             self.assertTrue(size <= padded < size + 4096)
             self.assertFalse(any(new[after + size:after + padded]))
             if rva <= debug < rva + size:
@@ -56,3 +63,4 @@ class LauncherLayoutTests(unittest.TestCase):
                 checked_debug = True
             self.assertTrue(old[before:before + size] == new[after:after + size])
         self.assertTrue(checked_debug)
+        self.assertEqual(cursor, len(aligned))

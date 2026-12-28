@@ -238,6 +238,7 @@ describe("official game setup completion", () => {
       error: expect.stringMatching(/설치 파일 검증 실패.*형식/),
     });
     expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(lastFailures("POE2", "Kakao Games", null)).toContain("실행 파일 형식·크기 오류");
     expect(mocks.rm).toHaveBeenCalledOnce();
     setupFile = windowsBinaryFixture(false);
     expect((await runGameSetupInstaller("Kakao Games", "POE2")).ok).toBe(true);
@@ -264,6 +265,7 @@ describe("official game setup completion", () => {
       error: expect.stringContaining("다운로드가 완료되지 않았습니다"),
     });
     expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(lastFailures("POE2", "Kakao Games", null)).toContain("설치 파일 다운로드 미완료");
     expect(mocks.rm).toHaveBeenCalledOnce();
     expect(isGameSetupActive()).toBe(false);
     expect(await runGameSetupInstaller("Kakao Games", "POE2")).toEqual({ ok: true });

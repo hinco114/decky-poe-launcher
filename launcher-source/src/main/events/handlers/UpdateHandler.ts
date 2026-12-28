@@ -331,6 +331,8 @@ export const triggerUpdateCheck = async (
       sendStatus(context, currentCheckIsSilent && !downloading
         ? { state: "idle" }
         : { state: "error", message: String(error), isSilent: false });
+    } finally {
+      context.onPortableUpdateSettled?.();
     }
     return;
   }
@@ -388,6 +390,8 @@ export const UpdateDownloadHandler: EventHandler<UIUpdateDownloadEvent> = {
         );
       } catch (error) {
         sendStatus(context, { state: "error", message: String(error) });
+      } finally {
+        context.onPortableUpdateSettled?.();
       }
       return;
     }
@@ -413,6 +417,8 @@ export const UpdateInstallHandler: EventHandler<UIUpdateInstallEvent> = {
         await restartForPortableLauncherUpdate(_context.isLauncherBusy);
       } catch (error) {
         sendStatus(_context, { state: "error", message: String(error), isSilent: false });
+        // Restart can lose the race to a game while verifying the ZIP.
+        _context.onPortableUpdateSettled?.();
       }
       return;
     }

@@ -1,25 +1,24 @@
-# Decky POE Launcher v0.1.12
+# Decky POE Launcher v0.1.13
 
-[설치 ZIP 다운로드](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.12/Decky-POE-Launcher-v0.1.12.zip) · [v0.1.12 변경 내역](https://github.com/sunim87/decky-poe-launcher/releases/tag/v0.1.12) · [버그 제보](https://github.com/sunim87/decky-poe-launcher/issues)
+[설치 ZIP 다운로드](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.13/Decky-POE-Launcher-v0.1.13.zip) · [v0.1.13 변경 내역](https://github.com/sunim87/decky-poe-launcher/releases/tag/v0.1.13) · [버그 제보](https://github.com/sunim87/decky-poe-launcher/issues)
 
 스팀덱에서 POE1·POE2를 실행할 수 있도록 비공식 런처를 설치하고 Steam 게이밍 모드의 비 Steam 라이브러리에 등록합니다.
 
-**v0.1.12에는 런처 1.4.2-sd.46(빌드 30)가 포함됩니다.**
+**v0.1.13에는 런처 1.4.2-sd.47(빌드 31)가 포함됩니다.**
 
 ## 사용법
 
 ### 기존 사용자 업데이트 방법
 
-이미 v0.1.12에서 Steam 호환성 설정을 연결하셨다면 **POE2 Launcher**를 다시 실행해 자동 업데이트를 받아 주세요. 런처 버전이 **1.4.2-sd.46**이면 이번 수정 사항이 적용된 상태입니다.
+**게임과 런처를 제거할 필요가 없습니다.** 런처를 다시 실행해 업데이트 안내에 따라 재시작하세요. 런처에 **1.4.2-sd.47**이 표시되면 런처 업데이트가 완료된 상태입니다.
 
-**기존 런처를 제거하거나 POE1·POE2를 다시 설치할 필요가 없습니다.** 런처 자동 업데이트만으로는 Steam 바로가기의 실행 옵션이 바뀌지 않습니다. 새 Proton 선택 기능까지 사용하려면 아래 절차를 한 번 진행해 주세요.
+Decky 플러그인의 설치·복구 기능도 함께 업데이트하려면 아래 순서로 진행하세요.
 
-1. 게임을 종료하고 Steam에서 **POE2 Launcher**까지 완전히 종료합니다.
-2. [Decky-POE-Launcher-v0.1.12.zip](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.12/Decky-POE-Launcher-v0.1.12.zip)을 받아 Decky Loader의 ZIP 설치 기능으로 기존 플러그인에 덮어 설치합니다.
-3. Decky의 **Decky POE Launcher → 런처 설치/복구**를 한 번 누르고 등록이 끝날 때까지 기다립니다. 신규 사용자는 **런처 설치**를 누르세요.
-4. Steam 라이브러리에서 **POE2 Launcher**를 실행합니다. 기존 게임 파일과 Proton 환경은 유지됩니다.
+1. 게임과 Steam의 **POE2 Launcher**를 모두 종료합니다.
+2. [Decky-POE-Launcher-v0.1.13.zip](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.13/Decky-POE-Launcher-v0.1.13.zip)을 받아 Decky Loader의 ZIP 설치 기능으로 기존 플러그인에 덮어 설치합니다.
+3. Decky의 **Decky POE Launcher → 런처 설치/복구**를 한 번 누릅니다. **런처 설치**만 보이면 해당 버튼을 누르세요. 기존 게임 파일과 Proton 환경은 유지됩니다.
 
-`POE-Launcher-runtime-v0.1.12.zip`과 `launcher-update.json`은 런처 자동 업데이트용입니다. Decky에는 위의 **Decky-POE-Launcher** ZIP을 사용하세요.
+`POE-Launcher-runtime-v0.1.13.zip`과 `launcher-update.json`은 자동 업데이트용입니다. Decky에는 **Decky-POE-Launcher**로 시작하는 ZIP을 설치하세요.
 
 ### 게임 실행과 자동 복귀
 
@@ -126,7 +125,7 @@ POE1·POE2는 실행 전에 기본 그래픽 캐시의 상태를 확인합니다
 
 `launcher-source/`는 수정 런처의 소스입니다. 런처의 원 라이선스는 해당 폴더의 `LICENSE`에 있습니다. 플러그인 자체는 MIT 라이선스입니다.
 
-런처 빌드용 외부 DLL은 현재 체크아웃한 소스의 `bin/release.json`과 일치하는 설치 ZIP에서 복구합니다. 예를 들어 v0.1.12에서는 `python scripts/restore_assets.py ../Decky-POE-Launcher-v0.1.12.zip`을 실행합니다. 저장소에서 관리하는 설정 파일은 그대로 유지됩니다. 이어 `launcher-source/`에서 `npm ci`, `npm run build:check` 후 electron-builder로 Windows 폴더 패키지를 만듭니다. 배포 폴더를 `python scripts/package.py <win-unpacked 경로>`로 전달합니다.
+런처 빌드용 외부 DLL은 현재 체크아웃한 소스의 `bin/release.json`과 일치하는 설치 ZIP에서 복구합니다. 예를 들어 v0.1.13에서는 `python scripts/restore_assets.py ../Decky-POE-Launcher-v0.1.13.zip`을 실행합니다. 저장소에서 관리하는 설정 파일은 그대로 유지됩니다. 이어 `launcher-source/`에서 `npm ci`, `npm run build:check` 후 electron-builder로 Windows 폴더 패키지를 만듭니다. 배포 폴더를 `python scripts/package.py <win-unpacked 경로>`로 전달합니다.
 
 패키징 과정에서 검증한 무서명 Electron 실행 파일만 4KiB 경계에 맞춰 Wine에서 코드 페이지를 공유할 수 있게 합니다. 원본 빌드 폴더와 게임 실행 파일은 그대로 유지됩니다. Electron 빌드가 달라지면 기본 파일이 그대로 들어가므로 `scripts/launcher_layout.py`의 대상과 실제 메모리 공유 여부를 다시 확인하세요. `--reuse-payload`는 기존 ZIP을 재사용하므로 새 배치를 적용하지 않습니다.
 

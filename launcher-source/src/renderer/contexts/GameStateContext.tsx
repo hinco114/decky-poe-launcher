@@ -56,6 +56,10 @@ export function GameStateProvider({ children }: { children: ReactNode }) {
             serviceId,
           );
           if (pendingSync.current.get(key) !== request) return;
+          // Never turn another game's idle result into permission to start
+          // this selection. Reuse the normal retry path for a bad snapshot.
+          if (status?.gameId !== gameId || status.serviceId !== serviceId)
+            throw new Error("선택한 게임과 상태 확인 결과가 다릅니다.");
           setGameStatusMap((prev) => ({ ...prev, [key]: status }));
         } catch (error) {
           if (pendingSync.current.get(key) !== request) return;

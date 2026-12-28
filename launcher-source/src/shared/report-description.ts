@@ -3,6 +3,14 @@ export const kakaoArguments =
   /kakaogamesstarter|daumgamestarter|--kakao\b|spawnargs\b|\.exe(?:\||%7c)[^\r\n]*(?:\||%7c)/i;
 
 const hidden = "[…]";
+// Proton helpers sometimes print a bare, dotted credential next to an error.
+// Mask the whole word before other rules split it into individually short fields.
+export function maskCompactCredentials(text: string) {
+  return text.replace(/\S+/g, (word) =>
+    /(?:^|[^\w-])(?:eyJ[\w-]{5,}\.{1,2}[\w-]+\.|[\w-]{12,}\.{1,2}[\w-]{8,}\.[\w-]{12,})/.test(word)
+      ? hidden : word,
+  );
+}
 const blocked = "[민감 정보가 포함될 수 있는 줄 제외]";
 export const descriptionInputLimit = 2000;
 export const descriptionReportLimit = 1000;
@@ -15,7 +23,7 @@ const field =
 // A short one-time code can look like an HTTP or socket error number.
 // Only classify it by an explicit authentication label.
 const codeLabel =
-  /\[?(?:\b(?:[mht]?otp|pin|2fa|mfa)\]?(?:[_ -]?(?:code|번호|코드))?|\b(?:verification|security|one[_ -]?time)[_ -]?code|(?:인증|보안|일회용)\s*(?:번호|코드))(?:은|는|이|가|을|를)?[\]"']?(?:\s*[:=：]\s*|\s+|(?=[\d０-９])|$)(?:is\s+)?(?:(?:(?:입력|값)\s*[:=：]?\s*)?[[(“"'【]?((?:[\d０-９][ -]?){2,11}[\d０-９](?![a-z\d０-９-]))[\])”"'】]?)?/gi;
+  /\[?(?:\b(?:[mht]?otp|pin|2fa|mfa)\]?(?:[_ -]?(?:code|번호|코드))?|\b(?:auth|verification|security|one[_ -]?time)[_ -]?code|(?:인증|보안|일회용)\s*(?:번호|코드))(?:은|는|이|가|을|를)?[\]"']?(?:\s*[:=：]\s*|\s+|(?=[\d０-９])|$)(?:is\s+)?(?:(?:(?:입력|값)\s*[:=：]?\s*)?[[(“"'【]?((?:[\d０-９][ -]?){2,11}[\d０-９](?![a-z\d０-９-]))[\])”"'】]?)?/gi;
 
 // A field may contain spaces. Only keep the suffix after a clear delimiter,
 // a closing quote or an identifiable diagnostic that follows the value.
@@ -70,7 +78,7 @@ function maskLine(line: string): string | undefined {
     from = start + item[0].length;
   }
   safe += line.slice(from);
-  safe = safe
+  safe = maskCompactCredentials(safe)
     .replace(
       /(?:[a-z]:[\\/]|\\\\|~[\\/]|\/(?:home|run|var|tmp|mnt|media|users|opt|usr|root|storage)\/).*?(?:\.(?:exe|dll|ggpk|ini|so|js|txt|log)\b(?=[\s),:]|$)|(?=['"](?:[\s,)]|$)|$))/gi,
       hidden,
@@ -86,7 +94,7 @@ function maskLine(line: string): string | undefined {
     )
     .replace(/(?:\b[\da-f]{2}-){5}[\da-f]{2}\b/gi, hidden)
     .replace(
-      /\b\d{4}-\d\d-\d\d(?= \d\d:\d\d)|\+?(?:\d[ .()-]{0,3}){8,}\d/g,
+      /\b\d{4}-\d\d-\d\d(?= \d\d:\d\d)|\+?(?:[\d０-９][ .()-]{0,3}){8,}[\d０-９]/g,
       (number) => (/^\d{4}-\d\d-\d\d$/.test(number) ? number : hidden),
     );
   return sensitive.test(safe.replace(statusPhrase, "")) ? blocked : safe;

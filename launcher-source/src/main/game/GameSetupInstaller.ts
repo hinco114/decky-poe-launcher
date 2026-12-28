@@ -246,7 +246,12 @@ export const runGameSetupInstaller = async (
     const body = download ?? (error as AxiosError<unknown>)?.response?.data;
     if (body instanceof Readable && !body.destroyed) body.destroy();
     setupActive = false;
-    failed(step, error, scope(gameId, serviceId));
+    // Keep the same distinction in the report even when no OS error code
+    // exists. Never add the response body or the temporary path.
+    const detail = (error as Error)?.message === incomplete
+      ? { code: "SETUP_INCOMPLETE" }
+      : error;
+    failed(step, detail, scope(gameId, serviceId));
     if (targetDir)
       await fsp.rm(targetDir, { recursive: true, force: true }).catch(() => {});
     const message = `${step} 실패 · ${setupReason(step, error)}`;

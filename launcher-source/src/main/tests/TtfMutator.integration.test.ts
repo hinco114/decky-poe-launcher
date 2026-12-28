@@ -8,11 +8,12 @@ import { describe, expect, it } from "vitest";
 import { FONT_MUTATION_DEFINITIONS } from "../../shared/font-targets";
 import { mutateTtfSfnt } from "../workers/otfMutator";
 
-const SAMPLE_DIR = path.resolve(
+const SAMPLE_DIR = process.env.POE_TEST_FONT_DIR || path.resolve(
   __dirname,
   "../../../../POE2-unofficial-launcher-gh-pages/fonts",
 );
-const hasSamples = fs.existsSync(SAMPLE_DIR);
+const src = path.join(SAMPLE_DIR, "DNFForgedBlade-Light.ttf");
+const hasSamples = fs.existsSync(src);
 
 function readTables(buf: Buffer): Record<string, Buffer> {
   const numTables = buf.readUInt16BE(4);
@@ -29,9 +30,6 @@ function readTables(buf: Buffer): Record<string, Buffer> {
 
 describe.skipIf(!hasSamples)("TtfMutator — SFNT 테이블 보존 변조기", () => {
   it("DNFForgedBlade-Light.ttf의 렌더링 보조 테이블을 보존한다", () => {
-    const src = path.join(SAMPLE_DIR, "DNFForgedBlade-Light.ttf");
-    if (!fs.existsSync(src)) return;
-
     const original = fs.readFileSync(src);
     const rule = FONT_MUTATION_DEFINITIONS["Noto Sans CJK TC Book"];
     const mutated = mutateTtfSfnt(original, rule, 100);

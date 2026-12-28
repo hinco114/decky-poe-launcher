@@ -53,6 +53,29 @@ async function loadPage(game = "POE2", page?: string, trigger = "GAME_START_" + 
 
 describe("manual login returning to the homepage", () => {
   const home = "https://poe.kakaogames.com/";
+  it.each(["ACCOUNT_MANUAL_LOGIN", "GAME_START_POE1", "GAME_START_POE2"])(
+    "leaves OAuth consent and generic submit buttons to the user during %s",
+    async trigger => {
+      document.body.innerHTML = '<button class="btn_g" type="submit">전송</button>';
+      const click = vi.fn();
+      document.body.firstElementChild!.addEventListener("click", click);
+      await loadPage("POE2", "https://kauth.kakao.com/oauth/authorize", trigger);
+      document.body.innerHTML = '<button class="btn_agree">동의</button>';
+      document.body.firstElementChild!.addEventListener("click", click);
+      await vi.advanceTimersByTimeAsync(1200);
+      expect(click).not.toHaveBeenCalled();
+      expect(ipcRenderer.send).toHaveBeenCalledWith("window-visibility-request", true);
+      expect(ipcRenderer.send).toHaveBeenCalledWith("automation:update-timeout", -1, "KakaoAuthHandler");
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+  it("does not flash a short-lived OAuth redirect during game launch", async () => {
+    await loadPage("POE1", "https://kauth.kakao.com/oauth/authorize");
+    jsdom.reconfigure({ url: home });
+    await vi.advanceTimersByTimeAsync(1300);
+    expect(ipcRenderer.send).not.toHaveBeenCalledWith("window-visibility-request", true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
   it.each([
     "https://accounts.kakao.com/login/simple",
     "https://accounts.kakao.com/verification",
@@ -215,6 +238,18 @@ describe.each([
   ["Daum", "https://logins.daum.net/loginform.do", "login__container--btn-kakao"],
   ["Kakao member", "https://member.kakaogames.com/login", "btn-common btn-type--icon btn-type__emph3"],
 ])("%s login readiness", (_name, page, classes) => {
+  it("waits for a CSS-hidden login panel to become visible", async () => {
+    document.body.innerHTML = '<div style="display:none"><button class="' + classes + '">카카오 로그인</button></div>';
+    const clicked = vi.fn();
+    document.querySelector("button")!.addEventListener("click", clicked);
+    await loadPage("POE2", page);
+    expect(clicked).not.toHaveBeenCalled();
+    document.querySelector("div")!.style.display = "block";
+    await vi.advanceTimersByTimeAsync(1);
+    expect(clicked).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(vi.getTimerCount()).toBe(0);
+  });
   it.each(["disabled", "aria-disabled"])("waits for %s to clear before one click", async (attribute) => {
     const button = document.createElement("button");
     button.className = classes;
@@ -273,6 +308,124 @@ describe.each([
 
 describe("login page visibility and cleanup", () => {
   const verification = "https://security-center.kakaogames.com/verification";
+  it("does not dismiss or accept an install guide on a changed route after canceling consent", async () => {
+    let answer!: (value: boolean) => void;
+    const pending = new Promise<boolean>(resolve => { answer = resolve; });
+    document.body.innerHTML = '<div class="section--device-save"><button class="btn-confirm">확인</button></div>';
+    const original = vi.fn();
+    document.querySelector("button")!.addEventListener("click", original);
+    await loadPage("POE1", verification, "GAME_START_POE1", pending);
+    history.replaceState({}, "", "#phone");
+    document.body.innerHTML = '<input type="tel"><div id="starterInstallGuideLayer">' +
+      '<button class="popup__link--confirm">설치</button>' +
+      '<div class="layer_foot"><a href="#" class="btn_close">닫기</a></div></div>';
+    const attempted = vi.fn();
+    document.querySelector("a")!.addEventListener("click", attempted);
+    document.querySelector("button")!.addEventListener("click", attempted);
+    answer(false);
+    await vi.advanceTimersByTimeAsync(11000);
+    expect(original).not.toHaveBeenCalled();
+    expect(attempted).not.toHaveBeenCalled();
+    expect(ipcRenderer.send).toHaveBeenCalledWith("window-visibility-request", true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it.each(["during", "after"])("keeps the verification step accessible when the install overlay arrives %s a route change", async when => {
+    document.body.innerHTML = '<div class="section--device-save"><button class="btn-confirm">확인</button></div>';
+    const shown = () => {
+      history.replaceState({}, "", "#phone");
+      document.body.innerHTML = '<input type="tel">';
+    };
+    const confirm = vi.fn(() => { if (when === "during") shown(); });
+    document.querySelector("button")!.addEventListener("click", confirm);
+    await loadPage("POE2", verification, "GAME_START_POE2", true);
+    await vi.advanceTimersByTimeAsync(1);
+    if (when === "after") shown();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ipcRenderer.send).toHaveBeenCalledWith("window-visibility-request", true);
+    document.body.insertAdjacentHTML("beforeend",
+      '<div id="starterInstallGuideLayer"><button class="popup__link--confirm">설치</button>' +
+      '<div class="layer_foot"><a href="#" class="btn_close">닫기</a></div></div>');
+    const close = vi.fn((event: Event) => event.preventDefault());
+    const install = vi.fn();
+    document.querySelector("a")!.addEventListener("click", close);
+    document.querySelector("button")!.addEventListener("click", install);
+    await vi.advanceTimersByTimeAsync(1);
+    document.body.append(document.createElement("span"));
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenCalledOnce();
+    expect(install).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it.each(["GAME_START_POE2", "ACCOUNT_VALIDATION"])("ignores hidden or disabled simple login accounts during %s", async trigger => {
+    document.body.innerHTML = '<ul class="list_easy"><li hidden><a role="button">계정</a></li></ul>';
+    const account = document.querySelector("a")!;
+    const click = vi.fn();
+    account.addEventListener("click", click);
+    await loadPage("POE2", "https://accounts.kakao.com/login/simple", trigger);
+    account.setAttribute("aria-disabled", "true");
+    document.querySelector("li")!.hidden = false;
+    await vi.advanceTimersByTimeAsync(5);
+    expect(click).not.toHaveBeenCalled();
+    account.removeAttribute("aria-disabled");
+    await vi.advanceTimersByTimeAsync(10001);
+    expect(click).toHaveBeenCalledOnce();
+    if (trigger === "ACCOUNT_VALIDATION")
+      expect(ipcRenderer.send).not.toHaveBeenCalledWith("window-visibility-request", true, "stalled-login");
+    else
+      expect(ipcRenderer.send).toHaveBeenCalledWith("window-visibility-request", true, "stalled-login");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it("reveals a stalled verification fragment without repeating the PC confirmation", async () => {
+    document.body.innerHTML = '<div class="section--device-save"><button class="btn-confirm">확인</button></div>';
+    const clicked = vi.fn(() => {
+      history.replaceState({}, "", "#checking");
+      document.body.innerHTML = "<div>연결을 확인해 주세요.</div>";
+    });
+    document.querySelector("button")!.addEventListener("click", clicked);
+    await loadPage("POE2", verification, "GAME_START_POE2", true);
+    await vi.advanceTimersByTimeAsync(11000);
+    expect(clicked).toHaveBeenCalledTimes(1);
+    expect(ipcRenderer.send).toHaveBeenCalledWith("window-visibility-request", true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it("keeps a genuine OAuth prompt accessible when only the hash changes", async () => {
+    document.body.innerHTML = '<button class="btn_agree">동의</button>';
+    const clicked = vi.fn();
+    document.querySelector("button")!.addEventListener("click", clicked);
+    await loadPage("POE2", "https://kauth.kakao.com/oauth/authorize");
+    history.replaceState({}, "", "#consent");
+    await vi.advanceTimersByTimeAsync(1300);
+    expect(clicked).not.toHaveBeenCalled();
+    expect(ipcRenderer.send).toHaveBeenCalledWith("window-visibility-request", true);
+  });
+  it.each(["waiting", "on-click", "late-input", "second-fragment"])("reveals manual verification after a same-document route change (%s)", async when => {
+    let answer!: (value: boolean) => void;
+    const pending = new Promise<boolean>(resolve => { answer = resolve; });
+    const toManual = () => {
+      history.replaceState({}, "", "#manual");
+      document.body.innerHTML = when === "late-input" || when === "second-fragment" ? "" : '<input type="tel">';
+    };
+    document.body.innerHTML = '<div class="section--device-save"><button class="btn-confirm">확인</button></div>';
+    const clicked = vi.fn(toManual);
+    document.querySelector("button")!.addEventListener("click", clicked);
+    await loadPage("POE2", verification, "GAME_START_POE2", pending);
+    if (when === "waiting") toManual();
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(ipcRenderer.send).not.toHaveBeenCalledWith("window-visibility-request", true);
+    answer(when !== "waiting");
+    await vi.advanceTimersByTimeAsync(1);
+    if (when === "late-input" || when === "second-fragment") {
+      expect(ipcRenderer.send).not.toHaveBeenCalledWith("window-visibility-request", true);
+      if (when === "second-fragment") history.replaceState({}, "", "#verify");
+      document.body.innerHTML = '<input type="tel">';
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    expect(clicked).toHaveBeenCalledTimes(when === "waiting" ? 0 : 1);
+    expect(ipcRenderer.send).toHaveBeenCalledWith("window-visibility-request", true);
+    await vi.advanceTimersByTimeAsync(11000);
+    expect(vi.getTimerCount()).toBe(0);
+  });
   it.each([
     ["login", '<input type="checkbox" name="saveSignedIn">'],
     ["qr_login", '<label id="label-staySignedIn"></label><input type="checkbox" name="staySignedIn">'],
@@ -437,6 +590,27 @@ describe("current Kakao POE2 homepage start flow", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("recognizes a login prompt inserted by changing only the existing text node", async () => {
+    document.body.innerHTML = '<span>대기 중</span><button class="popup__link--confirm">확인</button>';
+    const clicked = vi.fn();
+    document.querySelector("button")!.addEventListener("click", clicked);
+    Object.defineProperty(document.body, "innerText", {
+      configurable: true,
+      get: () => document.querySelector("span")!.textContent,
+    });
+    try {
+      await loadPage("POE1", "https://pubsvc.kakaogames.com/gamestart/poe.html");
+      expect(clicked).not.toHaveBeenCalled();
+      document.querySelector("span")!.firstChild!.nodeValue = "로그인이 필요한 서비스입니다.";
+      await vi.advanceTimersByTimeAsync(30001);
+      expect(clicked).toHaveBeenCalledOnce();
+      expect(ipcRenderer.send).toHaveBeenCalledWith("automation:login-required");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      Reflect.deleteProperty(document.body, "innerText");
+    }
+  });
+
   it("signals a login prompt once, without the page text, account or query", async () => {
     document.body.innerHTML = '<button class="popup__link--confirm" disabled>확인</button>';
     const button = document.querySelector("button")!;
@@ -497,6 +671,26 @@ describe("current Kakao POE2 homepage start flow", () => {
     );
   });
 
+  it.each([1280, 1024, 1281])("uses the PC start control only at the official narrow layout breakpoint (%i)", async width => {
+    vi.spyOn(window, "innerWidth", "get").mockReturnValue(width);
+    document.body.innerHTML = '<style>.area_gnb.pc { display:none !important }</style>' +
+      '<header class="doc-header"><div class="inner_header"><div class="area_gnb pc">' +
+      '<nav id="gnbContent" class="doc-gnb">' + startButton + '</nav></div></div></header>';
+    const button = document.querySelector<HTMLButtonElement>(".btn_start")!;
+    const started = vi.fn();
+    button.addEventListener("click", started);
+    button.disabled = true;
+    await loadPage();
+    expect(started).not.toHaveBeenCalled();
+    button.disabled = false;
+    button.hidden = true;
+    await vi.advanceTimersByTimeAsync(10);
+    expect(started).not.toHaveBeenCalled();
+    button.hidden = false;
+    await vi.advanceTimersByTimeAsync(11000);
+    expect(started).toHaveBeenCalledTimes(width <= 1280 ? 1 : 0);
+  });
+
   it("dismisses an active intro for today before clicking start", async () => {
     document.body.innerHTML = introModal + startButton;
     const clicked: string[] = [];
@@ -507,6 +701,22 @@ describe("current Kakao POE2 homepage start flow", () => {
     await loadPage();
 
     expect(clicked).toEqual(["btn_today", "btn_start"]);
+  });
+  it("closes an intro once even if the daily button is disabled and the start button is late", async () => {
+    document.body.innerHTML = introModal;
+    document.querySelector<HTMLButtonElement>(".btn_today")!.disabled = true;
+    const close = vi.fn();
+    document.querySelector(".btn_close")!.addEventListener("click", close);
+    await loadPage();
+    document.querySelector(".layer_body")!.classList.add("closing");
+    await vi.advanceTimersByTimeAsync(1);
+    document.body.insertAdjacentHTML("beforeend", startButton);
+    const start = vi.fn();
+    document.querySelector(".btn_start")!.addEventListener("click", start);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(close).toHaveBeenCalledOnce();
+    expect(start).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("skips disabled copies of the start button and uses one enabled button", async () => {
@@ -534,6 +744,15 @@ describe.each(["POE1", "POE2"])("%s game start readiness", (game) => {
     return { button, started };
   }
 
+  it("skips a stale CSS-hidden copy of the start button", async () => {
+    const stale = addButton();
+    stale.button.style.visibility = "hidden";
+    const current = addButton();
+    await loadPage(game);
+    expect(stale.started).not.toHaveBeenCalled();
+    expect(current.started).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
   it("waits for a disabled button to be enabled, then stops observing", async () => {
     const { button, started } = addButton();
     button.disabled = true;

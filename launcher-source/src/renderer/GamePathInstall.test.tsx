@@ -265,6 +265,28 @@ it("rechecks the selected game on retry and never reinstalls over a newly detect
   expect(setup).toHaveBeenCalledExactlyOnceWith("Kakao Games", "POE2");
 });
 
+it.each([false, true])(
+  "checks for a completed POE2 setup before installing after a canceled picker (prior busy response %s)",
+  async (busy) => {
+    await select("POE2");
+    if (busy) {
+      setup.mockResolvedValueOnce({ ok: false, busy: true });
+      await click(install());
+    }
+    pick.mockResolvedValueOnce({ ok: false, canceled: true });
+    await click(button(".game-path-manual-row button"));
+    const installed = missing("Kakao Games", "POE2");
+    Object.assign(installed.registry, {
+      path: "C:\\POE2", verification: "valid", state: "found",
+    });
+    diagnose.mockResolvedValueOnce(installed);
+    await click(install());
+    expect(setup).toHaveBeenCalledTimes(busy ? 1 : 0);
+    expect(install().textContent).toContain("설치 경로 확인됨");
+    expect(install().disabled).toBe(true);
+  },
+);
+
 it("allows switching back from POE2 to POE1 without losing the install action", async () => {
   await select("POE2");
   await select("POE1");
@@ -320,6 +342,29 @@ it("does not open a stale manual path prompt while switching the main game", asy
   });
   expect(document.querySelector(".game-path-modal-overlay")).toBeNull();
   await click(button(".status-manual-path-button"));
+  expect(button(".game-path-game-label").textContent).toBe("POE2");
+});
+
+it("discards a POE1 conflict arriving while POE2 selection is being saved", async () => {
+  const conflict = missing("Kakao Games", "POE1");
+  conflict.hasPathConflict = true;
+  Object.assign(conflict.config, { path: "C:\\POE1", verification: "valid" });
+  let finishLookup!: () => void;
+  diagnose.mockImplementationOnce(() => new Promise((resolve) => {
+    finishLookup = () => resolve(conflict);
+  }));
+  await click(button(".game-path-modal-footer .ghost"));
+  let finishSelection!: () => void;
+  window.electronAPI.setConfig = () => new Promise((resolve) => {
+    finishSelection = resolve;
+  });
+  await click(button('[aria-label="POE2 선택"]'));
+  await act(async () => finishLookup());
+  expect(button(".game-path-modal-overlay")).toBeNull();
+  await act(async () => finishSelection());
+  expect(button(".game-path-modal-overlay")).toBeNull();
+  expect(diagnose).toHaveBeenLastCalledWith("Kakao Games", "POE2");
+  await click(button(".main-start__link"));
   expect(button(".game-path-game-label").textContent).toBe("POE2");
 });
 

@@ -128,6 +128,38 @@ class Tests(unittest.TestCase):
         self.assertTrue(self.updater.apply())
         self.assertEqual(self.updater.current(), 2)
 
+    def test_manifest_write_failure_preserves_previous_offline_update(self):
+        self.updater.download(self.manifest)
+        data = self.data + b'new build'
+        newer = {**self.manifest, 'build':3, 'size':len(data), 'sha256':hashlib.sha256(data).hexdigest()}
+        self.updater.opener = lambda *a, **k: io.BytesIO(data)
+        from launcher_updater import atomic_json
+        def write(file, value):
+            if value == newer: raise OSError('No space left on device')
+            atomic_json(file, value)
+        with patch('launcher_updater.atomic_json', side_effect=write), self.assertRaises(OSError):
+            self.updater.download(newer)
+        self.assertEqual(self.updater.archive.read_bytes(), self.data)
+        self.assertTrue(self.updater.apply())
+        self.assertEqual(self.updater.current(), 2)
+        self.assertEqual(self.game.read_bytes(), b'game')
+
+    def test_interruption_either_side_of_archive_swap_uses_matching_manifest(self):
+        data = self.data + b'new build'
+        newer = {**self.manifest, 'build':3, 'size':len(data), 'sha256':hashlib.sha256(data).hexdigest()}
+        self.updater.download(self.manifest)
+        candidate = self.base / '.launcher-update-next.json'
+        candidate.write_text(json.dumps(newer))
+        self.updater.recover()
+        self.assertEqual(json.loads(self.updater.pending.read_text()), self.manifest)
+        self.assertFalse(candidate.exists())
+        candidate.write_text(json.dumps(newer))
+        self.updater.archive.write_bytes(data)
+        self.assertTrue(LauncherUpdater(self.base).apply())
+        self.assertFalse(candidate.exists())
+        self.assertEqual(self.updater.current(), 3)
+        self.assertEqual(self.game.read_bytes(), b'game')
+
     def test_interrupted_download_frees_its_own_space_before_retry(self):
         partial = self.base / '.launcher-update.download'
         partial.write_bytes(self.data[:-1])
@@ -202,6 +234,24 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'checksum'): self.updater.download(self.manifest)
         self.assertEqual((self.updater.app/'POE2 Unofficial Launcher.exe').read_bytes(),b'old')
         self.assertFalse(self.updater.pending.exists())
+
+    def test_pending_build_with_empty_app_is_repaired_instead_of_reported_installed(self):
+        self.updater.download(self.manifest)
+        (self.updater.app / '.launcher-build.json').write_text('{"build":2}')
+        (self.updater.app / 'resources').mkdir()
+        (self.updater.app / 'resources/app.asar').touch()
+        self.assertTrue(self.updater.apply())
+        self.assertEqual((self.updater.app / 'resources/app.asar').read_bytes(), b'app')
+        self.assertEqual(self.game.read_bytes(), b'game')
+
+    def test_wrapper_migration_does_not_install_an_empty_helper(self):
+        current = self.base / 'launcher_updater.py'
+        current.write_bytes(b'working')
+        (self.updater.app / 'resources').mkdir()
+        (self.updater.app / 'resources/launcher_updater.py').touch()
+        with self.assertRaisesRegex(ValueError, 'launcher_updater'):
+            self.updater.install_helper()
+        self.assertEqual(current.read_bytes(), b'working')
 
     def test_retries_helper_install_after_launcher_swap(self):
         old_helper = self.base / 'launcher_updater.py'

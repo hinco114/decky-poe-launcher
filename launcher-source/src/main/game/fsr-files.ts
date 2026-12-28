@@ -36,12 +36,14 @@ export class FsrFiles {
     file: string;
     backup?: string;
     preserve?: boolean;
+    canRestore?: () => Promise<boolean>;
   }> = [];
 
   async replace(
     file: string,
     contents: string | Buffer | null | { from: string; sha256: string } | { base64: string; sha256: string },
     preserve = false,
+    settings?: { before: string | null; read: () => Promise<string | null> },
   ) {
     const old = await fileInfo(file);
     if (!old && contents === null) return;
@@ -72,6 +74,8 @@ export class FsrFiles {
         }
         if (backup) await fs.copyFile(file, backup, constants.COPYFILE_EXCL);
         try {
+          if (settings && await settings.read() !== settings.before)
+            throw new Error("게임 설정 파일이 변경되었습니다. 설정을 저장한 뒤 다시 시도해 주세요.");
           if (backup && (await fileInfo(backup))?.size !== old?.size)
             throw new Error("FSR 복원용 백업 검증 실패: " + path.basename(file));
           await fs.rename(tmp, file);
@@ -83,7 +87,10 @@ export class FsrFiles {
         await fs.rm(tmp, { force: true }).catch(() => {});
       }
     }
-    this.changes.push({ file, backup, preserve });
+    this.changes.push({
+      file, backup, preserve,
+      canRestore: settings ? async () => await settings.read() === contents : undefined,
+    });
   }
 
   async commit() {
@@ -95,8 +102,15 @@ export class FsrFiles {
 
   async rollback(cause: unknown) {
     const unrestored: string[] = [];
-    for (const { file, backup } of this.changes.reverse()) {
+    let settingsChanged = false;
+    for (const { file, backup, canRestore } of this.changes.reverse()) {
       try {
+        // A later save belongs to the user. Still undo the other payload writes.
+        if (canRestore && !await canRestore()) {
+          settingsChanged = true;
+          unrestored.push(backup ?? file);
+          continue;
+        }
         if (backup) await fs.rename(backup, file);
         else await fs.rm(file, { force: true });
       } catch {
@@ -106,7 +120,9 @@ export class FsrFiles {
     }
     if (unrestored.length) {
       throw new Error(
-        "FSR 원본 복원 실패. 다음 파일을 확인해 주세요.\n" +
+        (settingsChanged
+          ? "게임 설정 파일이 변경되었습니다. 최신 설정을 보존했습니다. 다음 파일을 확인해 주세요.\n"
+          : "FSR 원본 복원 실패. 다음 파일을 확인해 주세요.\n") +
           unrestored.join("\n"),
         { cause },
       );

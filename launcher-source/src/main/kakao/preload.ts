@@ -101,9 +101,6 @@ const SELECTORS = {
     BTN_KAKAO_LOGIN: ".login__container--btn-kakao",
     BTN_KAKAO_LEGACY: ".link_kakao_login",
   },
-  KAKAO_AUTH: {
-    BTN_AGREE: '.btn_agree, button[type="submit"].btn_g',
-  },
   KAKAO_LOGIN: {
     CHECKBOX_SAVE: 'input[name="saveSignedIn"]',
     QR_CHECKBOX: "#label-staySignedIn",
@@ -190,6 +187,12 @@ function reportStartButtonTimeout(handlerName: string) {
   });
 }
 
+// A fragment change does not load another document or restart the preload.
+// It can keep the page eligible for display, never for an automatic click.
+function pageWithoutFragment(url: string) {
+  return url.split("#", 1)[0];
+}
+
 function scheduleStableVisibilityReveal(options: {
   description: string;
   isReady: () => boolean;
@@ -201,7 +204,7 @@ function scheduleStableVisibilityReveal(options: {
   const delayMs = options.delayMs ?? USER_REQUIRED_PAGE_REVEAL_DELAY_MS;
 
   const timeoutId = window.setTimeout(() => {
-    if (window.location.href !== initialUrl) {
+    if (pageWithoutFragment(window.location.href) !== pageWithoutFragment(initialUrl)) {
       logger.log(
         `[Visibility] ${options.description} reveal skipped: URL changed before ${delayMs}ms.`,
       );
@@ -310,16 +313,19 @@ function observeAndInteract(
 // enable one in place, or keep a disabled copy before the active control.
 const buttonObserver = {
   attributes: true,
-  attributeFilter: ["disabled", "aria-disabled", "hidden", "inert"],
+  attributeFilter: ["disabled", "aria-disabled", "hidden", "inert", "class", "style"],
 };
 // Text nodes can be updated without inserting or removing any children.
 const accountObserver = {
-  attributeFilter: [...buttonObserver.attributeFilter, "class", "style"],
+  ...buttonObserver,
   characterData: true,
 };
+function usableButton(button: HTMLElement) {
+  return !button.closest(disabledControl) && isVisibleElement(button);
+}
 function clickEnabledStartButton(selector: string) {
   for (const button of document.querySelectorAll<HTMLElement>(selector)) {
-    if (button.closest(disabledControl)) continue;
+    if (!usableButton(button)) continue;
     return safeClick(button);
   }
   return false;
@@ -453,11 +459,24 @@ const DaumGameLoginValidationHandler: PageHandler = {
   },
 };
 
-/**
- * POE2 Main Page Handler
- * Matches the Kakao PoE2 homepage during a game-start flow.
- * Handles Intro Modal & Game Start Button
- */
+// The official page switches to a mobile menu at 1280 CSS pixels. Only the
+// desktop header contains GAME START, even in our default 1280-wide window.
+// This exception is for a requested POE2 start, never login or PC consent.
+function clickPoe2HomeStart() {
+  if (clickEnabledStartButton(SELECTORS.POE2.BTN_GAME_START)) return true;
+  if (window.innerWidth > 1280) return false;
+  const header = document.querySelector(".doc-header .area_gnb.pc");
+  if (!header || getComputedStyle(header).display !== "none") return false;
+  const buttons = header.querySelectorAll<HTMLButtonElement>(
+    "nav#gnbContent.doc-gnb > button.btn_start[type=button]",
+  );
+  if (buttons.length !== 1 || buttons[0].closest(disabledControl)) return false;
+  const style = getComputedStyle(buttons[0]);
+  if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")
+    return false;
+  return safeClick(buttons[0], "POE2 desktop game start");
+}
+
 const Poe2MainHandler: PageHandler = {
   name: "Poe2MainHandler",
   description: "POE2 Homepage - Intro Modal & Game Start",
@@ -467,17 +486,21 @@ const Poe2MainHandler: PageHandler = {
   execute: async () => {
     logger.log(`[Handler] Executing ${Poe2MainHandler.name}`);
 
+    let dismissedIntro: Element | null = null;
     const handleIntroModal = () => {
       const introModal = document.querySelector(SELECTORS.POE2.INTRO_MODAL);
-      if (!introModal) return;
+      if (!introModal || dismissedIntro === introModal) return;
 
-      const todayBtn = introModal.querySelector(SELECTORS.POE2.BTN_TODAY_CLOSE);
-      const closeBtn = introModal.querySelector(SELECTORS.POE2.BTN_CLOSE_X);
+      const todayBtn = introModal.querySelector<HTMLElement>(SELECTORS.POE2.BTN_TODAY_CLOSE);
+      const closeBtn = introModal.querySelector<HTMLElement>(SELECTORS.POE2.BTN_CLOSE_X);
 
       // The homepage saves its own daily-dismissal cookie when this is clicked.
-      if (safeClick(todayBtn as HTMLElement)) {
+      // A closing animation can mutate styles repeatedly before Start appears.
+      if (todayBtn && usableButton(todayBtn) && safeClick(todayBtn)) {
+        dismissedIntro = introModal;
         logger.log('[Poe2MainHandler] Clicked "Today Close"');
-      } else if (safeClick(closeBtn as HTMLElement)) {
+      } else if (closeBtn && usableButton(closeBtn) && safeClick(closeBtn)) {
+        dismissedIntro = introModal;
         logger.log('[Poe2MainHandler] Clicked "Close X"');
       }
     };
@@ -488,7 +511,7 @@ const Poe2MainHandler: PageHandler = {
         // Try handling modal first in every mutation cycle if it exists
         handleIntroModal();
 
-        if (clickEnabledStartButton(SELECTORS.POE2.BTN_GAME_START)) {
+        if (clickPoe2HomeStart()) {
           logger.log("[Poe2MainHandler] Clicked POE2 Main Start Button");
           if (obs) obs.disconnect();
           return true;
@@ -537,7 +560,7 @@ const LauncherCheckHandler: PageHandler = {
         }
       }
       return false;
-    }, LAUNCHER_CHECK_TIMEOUT_MS, undefined, buttonObserver);
+    }, LAUNCHER_CHECK_TIMEOUT_MS, undefined, accountObserver);
   },
 };
 
@@ -849,25 +872,16 @@ const KakaoQRLoginHandler: PageHandler = {
 const KakaoSimpleLoginHandler: PageHandler = {
   name: "KakaoSimpleLoginHandler",
   description: "Kakao Simple Login Page - Auto Click First Account",
+  timeoutMs: -1,
   match: (url) =>
     url.hostname === "accounts.kakao.com" &&
     url.pathname.includes("/login/simple"),
   triggeredBy: ["GAME_START_POE1", "GAME_START_POE2", "ACCOUNT_VALIDATION"],
-  execute: () => {
+  execute: (context) => {
     logger.log(`[Handler] Executing ${KakaoSimpleLoginHandler.name}`);
-    observeAndInteract((obs) => {
-      // Try to click the first account in the list
-      const firstItem = document.querySelector(
-        SELECTORS.KAKAO_SIMPLE.FIRST_ACCOUNT,
-      );
-
-      if (safeClick(firstItem as HTMLElement)) {
-        logger.log("[KakaoSimpleLoginHandler] Clicked first account in list.");
-        if (obs) obs.disconnect();
-        return true;
-      }
-      return false;
-    });
+    waitForLoginButton(context, "Kakao simple login", () =>
+      clickEnabledStartButton(SELECTORS.KAKAO_SIMPLE.FIRST_ACCOUNT),
+    );
   },
 };
 
@@ -890,7 +904,7 @@ const KakaoGamesMemberLoginHandler: PageHandler = {
         return true;
       const kakaoLoginButton = Array.from(document.querySelectorAll("button")).find(
         (button) => {
-          if (button.closest(disabledControl)) return false;
+          if (!usableButton(button)) return false;
           const text = button.textContent?.replace(/\s+/g, " ").trim() ?? "";
           return (
             text.includes("카카오 로그인") ||
@@ -925,19 +939,19 @@ const KakaoGamesAgreementHandler: PageHandler = {
 const KakaoAuthHandler: PageHandler = {
   name: "KakaoAuthHandler",
   description: "Kakao OAuth Consent",
+  timeoutMs: -1,
   match: (url) =>
     url.hostname === "kauth.kakao.com" &&
     url.pathname.includes("/oauth/authorize"),
   triggeredBy: ["GAME_START_POE1", "GAME_START_POE2", "ACCOUNT_MANUAL_LOGIN"],
-  execute: () => {
+  execute: (context) => {
     logger.log(`[Handler] Executing ${KakaoAuthHandler.name}`);
-    observeAndInteract((obs) => {
-      const agreeBtn = document.querySelector(SELECTORS.KAKAO_AUTH.BTN_AGREE);
-      if (safeClick(agreeBtn as HTMLElement)) {
-        if (obs) obs.disconnect();
-        return true;
-      }
-      return false;
+    // Existing sessions can redirect automatically. Leave any consent or
+    // account choice on the remaining page to the user.
+    scheduleStableVisibilityReveal({
+      description: "Kakao OAuth consent",
+      isReady: () => true,
+      reveal: () => context.setVisible(true),
     });
   },
 };
@@ -975,10 +989,8 @@ const SecurityCenterHandler: PageHandler = {
     let clickedPopup = false;
     let dismissedGuide = false;
     const verificationPage = location.href;
-    const usable = (el: HTMLElement) =>
-      !el.closest(disabledControl) && isVisibleElement(el);
     const findButton = (selector: string) =>
-      Array.from(document.querySelectorAll<HTMLElement>(selector)).find(usable);
+      Array.from(document.querySelectorAll<HTMLElement>(selector)).find(usableButton);
     const pcButton = () =>
       findButton(SELECTORS.SECURITY.PC_INFO_BTN_ATTR) ??
       findButton(".section--device-save " + SELECTORS.SECURITY.BTN_DESIGNATED_CONFIRM);
@@ -986,24 +998,30 @@ const SecurityCenterHandler: PageHandler = {
       const layer = document.getElementById("starterInstallGuideLayer");
       return layer && isVisibleElement(layer) ? layer : null;
     };
+    // Stay within one observation deadline when the phone panel changes
+    // fragments. A separate install guide can arrive after the panel.
+    // Never reuse consent or click a confirmation on the replacement route.
+    let manualRoute = false;
     const observePage = () => observeAndInteract(
       (observer) => {
         if (location.href !== verificationPage) {
-          observer?.disconnect();
+          manualRoute = true;
           clearDelayedReveal();
-          show(true);
-          return true;
+          if (!isKakaoSecurityCenterUrl(new URL(location.href))) {
+            observer?.disconnect();
+            return true;
+          }
         }
         const state = getSecurityCenterVisibilityState(document);
         const installer = guide();
-        if (state === "user-required" || installer) {
+        if (state === "user-required" || (installer && !manualRoute)) {
           clearDelayedReveal();
           // Only dismiss the site's own install overlay after it has already
           // presented a separate manual verification step. Never accept it.
           if (installer && clickedPcInfo && !dismissedGuide && state === "user-required" &&
               !installer.querySelector("input, form, iframe")) {
             const close = installer.querySelector<HTMLElement>('.layer_foot a.btn_close[href="#"]');
-            if (close && usable(close) && close.textContent?.trim() === "닫기") {
+            if (close && usableButton(close) && close.textContent?.trim() === "닫기") {
               dismissedGuide = true;
               safeClick(close, "Close stale starter guide");
             }
@@ -1011,6 +1029,7 @@ const SecurityCenterHandler: PageHandler = {
           show(true);
           return false;
         }
+        if (manualRoute) return false;
 
         const progress = state === "auto-progress";
         if (progress && !clickedPcInfo) {
@@ -1021,9 +1040,8 @@ const SecurityCenterHandler: PageHandler = {
             observer?.disconnect();
             clearDelayedReveal();
             show(false);
-            clickedPcInfo = true;
             void ipcRenderer.invoke("kakao:prepare-pc-verification").then(approved => {
-              if (location.href !== verificationPage) return;
+              if (location.href !== verificationPage) return observePage();
               if (approved !== true || guide() ||
                   getSecurityCenterVisibilityState(document) !== "auto-progress" ||
                   !button.isConnected || pcButton() !== button ||
@@ -1033,8 +1051,12 @@ const SecurityCenterHandler: PageHandler = {
               }
               // Start a fresh observation budget after consent, even when
               // the user left the native prompt open for several minutes.
-              if (location.href === verificationPage) observePage();
-            }).catch(() => { if (location.href === verificationPage) show(true); });
+              clickedPcInfo = true;
+              observePage();
+            }).catch(() => {
+              if (location.href === verificationPage) show(true);
+              else observePage();
+            });
             return true;
           }
         }
@@ -1056,9 +1078,9 @@ const SecurityCenterHandler: PageHandler = {
       10000,
       () => {
         clearDelayedReveal();
-        show(true);
+        if (pageWithoutFragment(location.href) === pageWithoutFragment(verificationPage)) show(true);
       },
-      { attributeFilter: [...buttonObserver.attributeFilter, "class", "style"] },
+      buttonObserver,
     );
     observePage();
   },
@@ -1197,7 +1219,7 @@ const KakaoManualValidationHandler: PageHandler = {
 const HANDLERS: PageHandler[] = [
   KakaoSimpleLoginHandler, // Priority 1: Automated account selection (matches /login/simple)
   KakaoQRLoginHandler, // Priority 2: QR Login auto-check
-  KakaoAuthHandler, // Priority 3: Automated OAuth consent
+  KakaoAuthHandler, // Priority 3: Interactive OAuth consent
   KakaoGamesMemberLoginHandler,
   KakaoGamesAgreementHandler,
   KakaoLoginValidationHandler, // Priority 3: Roadblock/Failure capture for other /login pages
@@ -1255,16 +1277,6 @@ async function dispatchPageLogic(triggerContext?: string) {
         handler.visibility,
         isValidationMode,
       );
-
-      // Account linking has no game-start deadline to reveal a stalled
-      // OAuth redirect. Leave the existing consent handling unchanged.
-      if (triggerContext === "ACCOUNT_MANUAL_LOGIN" && handler === KakaoAuthHandler) {
-        scheduleStableVisibilityReveal({
-          description: "manual login redirect",
-          isReady: () => true,
-          reveal: () => requestWindowVisibility(true),
-        });
-      }
 
       if (shouldShowOnMatch) {
         logger.log(

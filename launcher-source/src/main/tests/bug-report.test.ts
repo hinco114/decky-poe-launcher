@@ -220,6 +220,29 @@ it("keeps the real diagnostic and two adjacent lines on both sides", () => {
   ])
     expect(text).toContain(x);
 });
+it("hides every segment of unlabelled credentials in a log excerpt and a pasted report", () => {
+  for (const blob of [
+    "eyJExampleHeader12.AlicePayload12345678.SensitiveSig7890",
+    "eyJExampleHeader12..AliceNonce789." + "x".repeat(75) + ".SensitiveTag456",
+  ]) {
+    const lines = "before " + blob + "\n[ERROR] error 32 " + blob + "\nafter";
+    for (const result of [contextLog(lines, 900), cleanDescription(lines)]) {
+      expect(result).not.toMatch(/eyJExample|Alice|Sensitive|x{20}/);
+      expect(result).toContain("error 32");
+    }
+  }
+});
+it("masks phone numbers and apostrophes inside local folder names without losing the error", () => {
+  const text = contextLog([
+    "[ERROR] Access denied 'C:\\Users\\O'Cedar Mint\\D3D12Core.dll' error 32",
+    "[ERROR] failed /home/O'Juniper/play/game.exe",
+    "[ERROR] error 403 (+82) 10.3210.5678",
+  ].join("\n"), 900);
+  expect(text).not.toMatch(/Cedar|Mint|Juniper|3210|5678/);
+  expect(text).toContain("D3D12Core.dll");
+  expect(text).toContain("error 32");
+  expect(text).toContain("error 403");
+});
 it("masks private material in errors and surrounding lines", () => {
   const text = contextLog(
     [
@@ -492,6 +515,11 @@ it("times client lifecycle, tolerates PID handover and avoids guessing exit inte
   expect(summary("code=4 exited")).toContain("종료 원인 미확인");
   expect(summary("exit requested by user")).toContain("사용자 종료 요청");
   expect(summary("EXCEPTION_ACCESS_VIOLATION")).toContain("충돌 의심");
+  const deadlock = "2026/12/27 22:06:09 14984677 7c66fce5 [CRIT Client 236] Deadlock detected with timeout 15000ms; running graph nodes: Present";
+  expect(summary(deadlock)).toContain("화면 출력 교착");
+  expect(summary(deadlock + "\n" + graceful)).toContain("종료 단서 혼재");
+  expect(summary(deadlock.replace("Present", "Audio"))).not.toContain("화면 출력 교착");
+  expect(summary("[INFO Client 9] #Player: " + deadlock)).toContain("종료 원인 미확인");
   expect(summary("@From Test: fatal exception")).toContain("종료 원인 미확인");
   expect(summary("[INFO Client 1556] Bluejay: fatal exception")).toContain("종료 원인 미확인");
   expect(summary("[INFO Client 1556] <team> Bluejay: exit requested by user")).toContain("종료 원인 미확인");

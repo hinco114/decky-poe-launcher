@@ -431,6 +431,8 @@ export interface AppContext {
   processWatcher?: IProcessWatcher;
   releaseLaunchWindows?: (game: string) => void;
   onClientReady?: (pid: number) => void;
+  onClientStopped?: (pid: number) => void;
+  onPortableUpdateSettled?: () => void;
   gameUi?: {
     onRunningChange: (running: boolean) => void;
     release: () => void;

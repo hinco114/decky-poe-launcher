@@ -1,7 +1,7 @@
 {
-  "version": "1.4.2-sd.46",
-  "build": 30,
-  "sha256": "2cfc34b10caa281f4c45f09bf05a1bd4bb2d2f0aa751985c73d27f2ab93d5c5d",
+  "version": "1.4.2-sd.47",
+  "build": 31,
+  "sha256": "4e7c86445addf59ebfe23a5c903016e468a14b8718e523ae8eac5a5cb870ca9c",
   "features": [
     "Electron exit and automatic return during gameplay",
     "Steam-selected Proton for launcher and game",

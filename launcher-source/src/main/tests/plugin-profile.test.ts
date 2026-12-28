@@ -1,8 +1,10 @@
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
 import { parse } from "smol-toml";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+
 import { ensurePluginProfile } from "../game/plugin-profile";
 
 vi.mock("node:fs/promises", async (original) => ({
@@ -71,6 +73,16 @@ it.each(["lsfg", "mako"] as const)(
     expect(await read()).toBe(edited);
   },
 );
+it.each(["lsfg", "mako"] as const)(
+  "does not create a %s profile for the reserved Steam ID",
+  async (mode) => {
+    const initial = base(mode === "lsfg" ? "" : "mako");
+    await write("conf.toml", initial);
+    await ensurePluginProfile(dir, mode, "4294967295");
+    expect(await read()).toBe(initial);
+    expect(await fs.readdir(dir)).toEqual(["conf.toml"]);
+  },
+);
 it("preserves existing renamed Steam profiles", async () => {
   const initial = base("mako") + '[[profile]]\nname="custom"\n';
   await write("conf.toml", initial);
@@ -119,6 +131,77 @@ it("uses LSFG engine defaults if its plugin saved no default row", async () => {
   await write("conf.toml", "version=2\n[global]\nallow_fp16=true\n");
   await ensurePluginProfile(dir, "lsfg", id);
   expect(parse(await read()).profile).toEqual([{ name, active_in: [id] }]);
+});
+it.each([
+  "profile = [ ] # saved by Decky",
+  '"profile" = [\n # saved by Decky\n]',
+])(
+  "seeds an explicit empty LSFG array without disturbing other tables (%s)",
+  async (empty) => {
+    await write(
+      "conf.toml",
+      `version=2\n${empty}\n[global]\nallow_fp16=true\nprofile = []\n`,
+    );
+    await ensurePluginProfile(dir, "lsfg", id);
+    const seeded = await read();
+    expect(seeded).toContain("# saved by Decky");
+    expect(parse(seeded)).toMatchObject({
+      global: { allow_fp16: true, profile: [] },
+      profile: [{ name, active_in: [id] }],
+    });
+    await ensurePluginProfile(dir, "lsfg", id);
+    expect(await read()).toBe(seeded);
+  },
+);
+it.each(["lsfg", "mako"] as const)(
+  "seeds a nonempty inline %s profile array without replacing existing settings",
+  async (mode) => {
+    const label = mode === "lsfg" ? "" : "mako";
+    const previous =
+      '{ name = "' +
+      label +
+      '", multiplier = 3, docked = { flow_scale = 1.0 } },\n' +
+      '{ name = "Other", active_in = ["123"], multiplier = 4 },';
+    const original =
+      'version=2\n"profile" = [\n# saved\n' +
+      previous +
+      "\n]\n[global]\nprofile=[]\n";
+    await write("conf.toml", original);
+    await ensurePluginProfile(dir, mode, id);
+    const seeded = await read();
+    expect(seeded).toContain(previous);
+    expect(seeded).toContain("# saved");
+    const rows = parse(seeded).profile as { name: string }[];
+    expect(rows).toHaveLength(3);
+    expect(rows.find((row) => row.name === name)).toMatchObject({
+      multiplier: 3,
+      docked: { flow_scale: 1 },
+      active_in:
+        mode === "mako"
+          ? ["PathOfExile_KG.exe", "PathOfExile_x64_KG.exe"]
+          : [id],
+    });
+    expect(parse(seeded).global).toEqual({ profile: [] });
+    await ensurePluginProfile(dir, mode, id);
+    expect(await read()).toBe(seeded);
+  },
+);
+it("keeps large numeric IDs exact in both MAKO sidecars", async () => {
+  await write("conf.toml", base("mako"));
+  const otherGameId = "11721732290810740736";
+  for (const file of [meta, settings])
+    await write(
+      file,
+      '{"version":1,"profiles":{"mako":{},"Other":{"game_id":' +
+        otherGameId +
+        "}}}",
+    );
+  await ensurePluginProfile(dir, "mako", id);
+  for (const file of [meta, settings]) {
+    const stored = await read(file);
+    expect(stored).toContain('"game_id": ' + otherGameId);
+    expect(JSON.parse(stored).profiles[name]).toBeDefined();
+  }
 });
 it("keeps floating-point types and exact integer settings in copies", async () => {
   await write(

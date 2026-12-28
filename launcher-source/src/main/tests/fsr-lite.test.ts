@@ -470,6 +470,45 @@ describe("FSR Lite installation ownership", () => {
     expect(await fs.readFile(ini, "utf8")).toBe(broken);
     expect(await fs.readdir(game)).toEqual(["libxess.dll"]);
   });
+  it.each(["FSR", "MAKO"])("keeps a later game edit when the %s preference fails to save", async mode => {
+    const before = await fs.readFile(ini, "utf8");
+    const user = "[DISPLAY]\nrenderer_type=Vulkan\nframerate_limit=39\n";
+    const save = async () => {
+      await fs.writeFile(ini, user);
+      throw new Error("preference write failed");
+    };
+    const operation = mode === "FSR"
+      ? applyFsrLite(game, true, "normal", false, "toggle", save)
+      : applyMakoRenderer("POE2", save);
+    await expect(operation).rejects.toThrow("최신 설정을 보존했습니다");
+    expect(await fs.readFile(ini, "utf8")).toBe(user);
+    const folder = path.dirname(ini);
+    const backups = (await fs.readdir(folder)).filter(name => name.startsWith(path.basename(ini) + ".poe-old-"));
+    expect(backups).toHaveLength(1);
+    expect(await fs.readFile(path.join(folder, backups[0]), "utf8")).toBe(before);
+    expect(await fs.readdir(game)).not.toContain("dxgi.dll");
+    expect(isGraphicsChangePending()).toBe(false);
+  });
+  it("preserves newer display settings if they change during FSR payload installation", async () => {
+    const user = "[DISPLAY]\nrenderer_type=Vulkan\nframerate_limit=41\n";
+    const install = FsrFiles.prototype.installPayload;
+    const change = vi.spyOn(FsrFiles.prototype, "installPayload").mockImplementationOnce(async function (this: FsrFiles, ...args) {
+      await install.apply(this, args);
+      await fs.writeFile(ini, user);
+    });
+    const save = vi.fn();
+    try {
+      await expect(applyFsrLite(game, true, "normal", false, "toggle", save)).rejects.toThrow("설정 파일");
+    } finally {
+      change.mockRestore();
+    }
+    expect(save).not.toHaveBeenCalled();
+    expect(await fs.readFile(ini, "utf8")).toBe(user);
+    expect(await fs.readdir(game)).not.toContain("dxgi.dll");
+    await applyFsrLite(game, true);
+    await applyFsrLite(game, false);
+    expect(await fs.readFile(ini, "utf8")).toBe(user);
+  });
   it("round-trips complete DISPLAY values containing equals signs", async () => {
     const original =
       "[DISPLAY]\nrenderer_type=Vulkan ; fallback=DX11\nupscale=FSR ; custom=1\n";

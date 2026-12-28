@@ -223,6 +223,7 @@ class LauncherUpdater:
         self.base.mkdir(parents=True, exist_ok=True)
         self.app = self.base / 'launcher'
         self.pending = self.base / 'launcher-update-pending.json'
+        self.candidate = self.base / '.launcher-update-next.json'
         self.archive = self.base / '.launcher-update.zip'
         self.partial = self.base / '.launcher-update.download'
         self.backup = self.base / '.launcher-update-backup'
@@ -283,6 +284,19 @@ class LauncherUpdater:
 
     def recover(self):
         recover_runtime(self.base)
+        # An interrupted two-file commit may leave either ZIP on disk.
+        # Only promote the new manifest if its archive is already in place.
+        if self.candidate.is_file() and not self.candidate.is_symlink():
+            try:
+                manifest = validate_manifest(json.loads(self.candidate.read_text(encoding='utf8')))
+            except ValueError:
+                self.candidate.unlink()
+                return
+            if (self.archive.is_file() and self.archive.stat().st_size == manifest['size']
+                    and digest(self.archive) == manifest['sha256']):
+                self.candidate.replace(self.pending)
+            else:
+                self.candidate.unlink()
 
     def fetch_manifest(self):
         request = urllib.request.Request(FEED, headers={'User-Agent':'POE-Launcher-Updater'})
@@ -326,11 +340,16 @@ class LauncherUpdater:
     def stage_download(self, source, manifest):
         with zipfile.ZipFile(source) as archive:
             size = check_runtime_archive(archive, self.app)
+        # Reserve the metadata first. A full disk must not invalidate a
+        # previous verified download while replacing it with a new build.
         if source != self.archive:
+            atomic_json(self.candidate, manifest)
             source.replace(self.archive)
+            self.candidate.replace(self.pending)
+        else:
+            atomic_json(self.pending, manifest)
         # Preserve a valid download for offline retries, but only prompt for
         # restart if it can be installed. Recheck at apply time after exit.
-        atomic_json(self.pending, manifest)
         check_extraction_space(self.base, size)
         ensure_no_game_data(self.app)
         ensure_no_game_data(self.backup)
@@ -347,6 +366,8 @@ class LauncherUpdater:
     def install_helper(self):
         helper = self.app / 'resources/launcher_updater.py'
         if helper.is_file():
+            if not helper.stat().st_size:
+                raise ValueError('Incomplete launcher update: resources/launcher_updater.py')
             installed = self.base / 'launcher_updater.py'
             if installed.is_file() and installed.read_bytes() == helper.read_bytes():
                 return
@@ -371,9 +392,10 @@ class LauncherUpdater:
         if not self.pending.exists(): return False
         manifest = validate_manifest(json.loads(self.pending.read_text(encoding='utf8')))
         current = self.current()
-        if manifest['build'] == current:
+        if manifest['build'] == current and not missing_runtime_file(self.app, self.app):
             # A previous run may have swapped the launcher directory before
-            # it could finish installing the updater helper.
+            # it could finish installing the updater helper. An incomplete
+            # swap must still pass normal ZIP validation and extraction below.
             self.complete_install(manifest)
             return True
         if manifest['build'] < current:

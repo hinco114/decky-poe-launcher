@@ -6,6 +6,7 @@ import {
   GameProcessStopHandler,
 } from "../events/handlers/GameProcessStatusHandler";
 import { EventType, type AppContext, type ProcessEvent } from "../events/types";
+import { beginReportRun, playingClient } from "../game/report-session";
 import {
   getGameStatus,
   resetGameStatusCacheForTests,
@@ -204,6 +205,25 @@ describe("GameProcessStatusHandler", () => {
       await stop(kakao);
       await vi.advanceTimersByTimeAsync(3000);
       expect(gameUi.onRunningChange.mock.calls).toEqual([[true], [false]]);
+    });
+
+    it("notifies handoff after an overlapping bootstrap releases the confirmed client", async () => {
+      const bootstrap = { ...kakao, name: "PathOfExile_x64_KG.exe", pid: 990 };
+      await beginReportRun("test-absent", "POE2", "Kakao");
+      const remaining: Array<[number, number | undefined]> = [];
+      context.onClientStopped = (pid) => remaining.push([pid, playingClient()]);
+      try {
+        await start(bootstrap);
+        await start(kakao);
+        await vi.advanceTimersByTimeAsync(11000);
+        expect(playingClient()).toBeUndefined();
+        await stop(bootstrap);
+        expect(remaining).toEqual([[990, 991]]);
+        await stop(kakao);
+        expect(remaining.at(-1)).toEqual([991, undefined]);
+      } finally {
+        delete context.onClientStopped;
+      }
     });
 
     it("rejects a stale timer when only a different PID with the same name remains", async () => {

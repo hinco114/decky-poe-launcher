@@ -18,6 +18,7 @@ const messages = [
   /no such file or directory|permission denied|operation not permitted|read-only file system|no space left on device|access denied|sharing violation|resource busy or locked|Failed writing received data|Failure writing output to destination/i,
   /(?:mako-render|lsfg-vk)의 version = 2 설정이 필요합니다|(?:프레임 생성 설정|게임 실행 스크립트)의 Proton 경로를 확인하지 못했습니다|프레임 생성 설정을 위한 리눅스 홈을 찾지 못했습니다|게임 작업 폴더의 Linux 경로를 확인하지 못했습니다|Proton 실행 파일을 찾지 못했습니다|게임 실행 파일을 찾을 수 없습니다/,
   /그래픽 설정 변경이 진행 중입니다|게임을 종료한 뒤 그래픽 설정을 변경해 주세요|기존 Decky OptiScaler 설치를 먼저 제거해 주세요|FSR Lite는 스팀덱에서만 지원합니다/,
+  /게임 설정 파일이 변경되었습니다|게임 설정 파일을 확인해 주세요/,
   /FSR 설치 파일 검증 실패|FSR (?:복원 정보를|설치 파일 목록을|파일을|폴더를) 확인해 주세요|FSR 원본 복원 실패|잘못된 FSR 파일 이름|설치 파일 다운로드가 완료되지 않았습니다/,
   /저장 공간이 부족합니다|쓰기 권한과 드라이브의 읽기 전용 상태를 확인해 주세요|다른 게임이나 패처가 파일을 사용 중인지 확인해 주세요|저장 장치 연결과 파일 상태를 확인해 주세요/,
   /\b(?:TypeError|ReferenceError|RangeError|SyntaxError|UnhandledPromiseRejection|uncaughtException|unhandledRejection)\b/,

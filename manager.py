@@ -86,21 +86,32 @@ def shortcuts(data):
         value = data[pos:end].decode('utf8')
         pos = end + 1
         return value
-    def obj():
+    def obj(depth=0):
         nonlocal pos
         result = {}
         while True:
             kind = data[pos]; pos += 1
             if kind == 8: return result
             key = string()
-            if kind == 0: value = obj()
+            # Duplicate sections or indices must not overwrite an earlier
+            # shortcut. Nested tag sets do not identify library entries.
+            if depth <= 2 and key in result:
+                raise ValueError('Steam 바로가기 형식이 잘못되었습니다. 중복 필드를 확인하세요.')
+            if kind == 0: value = obj(depth + 1)
             elif kind == 1: value = string()
             elif kind in (2, 7):
                 fmt, size = ('<I', 4) if kind == 2 else ('<Q', 8)
                 value = struct.unpack_from(fmt, data, pos)[0]; pos += size
             else: raise ValueError('Steam 바로가기 형식을 읽지 못했습니다.')
             result[key] = value
-    root = obj()
+    try:
+        root = obj()
+    except (IndexError, ValueError, struct.error, RecursionError):
+        raise ValueError('Steam 바로가기 형식을 읽지 못했습니다. 저장이 끝난 뒤 다시 시도하세요.') from None
+    # An early end marker can hide saved entries behind an empty section.
+    # Only padding/end markers may follow a complete KeyValues document.
+    if data[pos:].strip(b'\x00\x08'):
+        raise ValueError('Steam 바로가기 형식을 읽지 못했습니다. 저장이 끝난 뒤 다시 시도하세요.')
     if not root and pos == len(data): return []
     sections = [value for name, value in root.items() if name.lower() == 'shortcuts']
     if len(sections) != 1 or not isinstance(sections[0], dict):
@@ -109,8 +120,12 @@ def shortcuts(data):
     # Steam clients may vary the casing of KeyValues field names.
     fields = {key.lower(): key for key in ('appid', 'AppName', 'Exe', 'StartDir', 'LaunchOptions')}
     for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError('Steam 바로가기 형식을 읽지 못했습니다.')
         for key in list(entry):
             field = fields.get(key.lower())
+            if field and field != 'appid' and not isinstance(entry[key], str):
+                raise ValueError('Steam 바로가기 형식을 읽지 못했습니다.')
             if field and field != key:
                 if field in entry: raise ValueError('Steam 바로가기 필드가 중복되었습니다.')
                 entry[field] = entry.pop(key)
@@ -146,9 +161,21 @@ def with_update_lock(method):
     return guarded
 
 
+def nonempty_file(path):
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except FileNotFoundError:
+        # Steam may rename files during a download or library move.
+        return False
+
+
 def has_runtime(app):
-    return all(path.is_file() and path.stat().st_size > 0 for path in
+    return all(nonempty_file(path) for path in
                (app / 'POE2 Unofficial Launcher.exe', app / 'resources/app.asar'))
+
+
+def valid_shortcut_id(appid):
+    return type(appid) is int and 0x80000000 <= appid < 0xffffffff
 
 
 class Manager:
@@ -176,7 +203,16 @@ class Manager:
 
     def record(self, user):
         file = self.manifest(user)
-        return json.loads(file.read_text()) if file.exists() else {}
+        # Never infer ownership from a damaged record. Repair can still
+        # identify our launcher from Steam's saved target and arguments.
+        try:
+            record = json.loads(file.read_text(encoding='utf8'))
+        except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
+            return {}
+        if not isinstance(record, dict): return {}
+        appid = record.get('appid')
+        if appid is None and record.get('phase') == 'registering': return record
+        return record if valid_shortcut_id(appid) else {}
 
     def entries(self, user):
         file = self.account(user) / 'shortcuts.vdf'
@@ -187,7 +223,18 @@ class Manager:
         try: args = shlex.split(entry.get('LaunchOptions', ''))
         except ValueError: return False
         return exe == str(self.wrapper) or (exe in ['/bin/bash', '/usr/bin/bash'] and
-            (args == [str(self.wrapper)] or self._steam_args_match(args)))
+            self._repair_args(args) is not None)
+
+    def _repair_args(self, args):
+        # Pre-v0.1.12 used the script as Bash's only argument. Decky layers
+        # could prepend e.g. "~/.lsfg %command%" to those launch options.
+        # Preserve the existing AppID (and profiles), validating every prefix
+        # just as we do for new shortcuts. Only the new form can finish a repair.
+        expected = self._steam_args()
+        if args == [str(self.wrapper)]: return expected
+        if args[-2:] == ['%command%', str(self.wrapper)]:
+            args = [*expected[:-1], *args[:-2], '%command%']
+        return args if self._steam_args_match(args) else None
 
     def _steam_args_match(self, args):
         expected = self._steam_args()
@@ -210,7 +257,7 @@ class Manager:
     @staticmethod
     def _unique_id(entries, entry):
         appid = entry.get('appid')
-        if type(appid) is not int or not 0x80000000 <= appid < 0xffffffff or sum(e.get('appid') == appid for e in entries) != 1:
+        if not valid_shortcut_id(appid) or sum(e.get('appid') == appid for e in entries) != 1:
             raise ValueError('Steam 바로가기 ID를 확인할 수 없습니다.')
         return appid
 
@@ -248,7 +295,8 @@ class Manager:
         found = self.current_shortcut(self.entries(user))
         current = installed_build(self.app)
         version = current.get('version', record.get('version')) if current is not None else '버전 확인 필요'
-        installed = has_runtime(self.app) and self.wrapper.is_file() and (self.base / 'launcher_updater.py').is_file()
+        installed = (nonempty_file(self.wrapper) and nonempty_file(self.base / 'launcher_updater.py')
+                     and not missing_runtime_file(self.app, self.app))
         return {'ok': True, 'installed': installed,
                 'registered': bool(found), 'appid': found or record.get('appid'),
                 'managed': bool(record), 'version': version}
@@ -294,10 +342,13 @@ class Manager:
             for library in libraries:
                 executable = library / 'steamapps/common' / relative
                 manifest = library / 'steamapps' / f'appmanifest_{appid}.acf'
-                if not executable.is_file(): continue
+                if not nonempty_file(executable): continue
                 # Files may appear before Steam finishes extracting the tool.
                 if manifest.is_file():
-                    flags = re.search(r'"StateFlags"\s*"(\d+)"', manifest.read_text(encoding='utf8'))
+                    try:
+                        flags = re.search(r'"StateFlags"\s*"(\d+)"', manifest.read_text(encoding='utf8'))
+                    except (FileNotFoundError, UnicodeDecodeError):
+                        continue
                     if not flags or int(flags[1]) != 4: continue
                 if not os.access(executable, os.X_OK):
                     blocked = True
@@ -315,21 +366,24 @@ class Manager:
         return {'ok': True, 'library': str(self.steam), 'dependencies': [
             {'appid': appid, 'name': name, 'installed': appid in paths} for appid, name, _ in DEPENDENCIES]}
 
+    def _required_tools(self):
+        paths = self.dependency_paths()
+        if any(appid not in paths for appid, _, _ in DEPENDENCIES):
+            raise ValueError('필수 Steam 도구 설치가 아직 끝나지 않았습니다. Steam 다운로드 상태를 확인하고 설치를 다시 눌러주세요.')
+        return paths[3658110], paths[1628350]
+
     @with_update_lock
     def prepare_install(self, user):
         self.ensure_stopped()
         record = self.record(user)
         existing = self._install_target(self.entries(user), record)
-        paths = self.dependency_paths()
-        if any(appid not in paths for appid, _, _ in DEPENDENCIES):
-            raise ValueError('필수 Steam 도구 설치가 아직 끝나지 않았습니다. Steam 다운로드 상태를 확인하고 설치를 다시 눌러주세요.')
-        proton, runtime = paths[3658110], paths[1628350]
+        self._required_tools()
         release = json.loads((self.root / 'bin/release.json').read_text())
         recover_runtime(self.base)
         current = installed_build(self.app)
         newer = current is not None and current.get('build', 0) > release.get('build', 0)
         if newer:
-            if not has_runtime(self.app):
+            if missing_runtime_file(self.app, self.app):
                 raise ValueError('최신 런처 파일이 손상됐습니다. 최신 Decky ZIP 설치 후 복구를 다시 눌러 주세요.')
         else:
             archive = self.root / 'bin/launcher.zip'
@@ -378,12 +432,10 @@ class Manager:
             helper = self.app / 'resources/launcher_updater.py' if newer else self.root / 'launcher_updater.py'
             if newer and not helper.is_file():
                 helper = self.base / 'launcher_updater.py'
-                if not helper.is_file():
-                    raise ValueError('업데이트 도우미가 없습니다. 최신 Decky ZIP 설치 후 복구를 다시 눌러 주세요.')
+            if not nonempty_file(helper):
+                raise ValueError('업데이트 도우미가 없거나 비어 있습니다. 최신 Decky ZIP 설치 후 복구를 다시 눌러 주세요.')
             shutil.copy2(helper, staging / 'launcher_updater.py')
             script = staging / self.wrapper.name
-            script.write_text(self._wrapper(proton, runtime), encoding='utf8')
-            script.chmod(0o755)
             artwork = self.base / 'artwork'
             if artwork.is_symlink(): raise ValueError('이미지 경로를 확인할 수 없습니다.')
             artwork.mkdir(exist_ok=True)
@@ -397,6 +449,10 @@ class Manager:
                 ensure_no_game_data(self.app)
                 ensure_no_game_data(previous)
             self.ensure_stopped()
+            # Extraction may span a Steam library move or an SD card removal.
+            # Resolve both tools again before the first destructive rename.
+            script.write_text(self._wrapper(*self._required_tools()), encoding='utf8')
+            script.chmod(0o755)
             if any(dest.is_symlink() or (dest.exists() and not dest.is_file()) for dest in files):
                 raise ValueError('런처 설치 경로를 확인할 수 없습니다.')
             if not newer:
@@ -429,8 +485,9 @@ class Manager:
                 args = shlex.split(entry.get('LaunchOptions', ''))
             except ValueError:
                 args = []
-            if self._steam_args_match(args):
-                reply['options'] = shlex.join(args)
+            repaired = self._repair_args(args)
+            if repaired is not None:
+                reply['options'] = shlex.join(repaired)
         if existing is None:
             reply['occupiedIds'] = [e['appid'] for e in entries if type(e.get('appid')) is int]
         return reply
@@ -442,7 +499,7 @@ class Manager:
 
     @with_update_lock
     def finish_install(self, user, appid):
-        if type(appid) is not int or not 0x80000000 <= appid < 0xffffffff: raise ValueError('잘못된 바로가기 ID입니다.')
+        if not valid_shortcut_id(appid): raise ValueError('잘못된 바로가기 ID입니다.')
         record = self.record(user)
         if not record: raise ValueError('설치 준비 기록이 없습니다.')
         entries = self.entries(user)
@@ -507,7 +564,7 @@ class Manager:
             for directory in targets:
                 if directory.exists(): self._remove_directory(directory)
             self.wrapper.unlink(missing_ok=True)
-            for name in ['launcher_updater.py', 'launcher-update-restart.flag', 'launcher-update-pending.json', 'launcher-update-status.json', '.launcher-update.zip', '.launcher-update.download']:
+            for name in ['launcher_updater.py', 'launcher-update-restart.flag', 'launcher-update-pending.json', 'launcher-update-status.json', '.launcher-update-next.json', '.launcher-update.zip', '.launcher-update.download']:
                 (self.base / name).unlink(missing_ok=True)
             artwork = self.base / 'artwork'
             if artwork.exists():

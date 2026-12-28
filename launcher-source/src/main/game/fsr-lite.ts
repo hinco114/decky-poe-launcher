@@ -362,11 +362,23 @@ async function readGameSettings(file: string) {
   }
 }
 
+// A payload repair can take long enough for the game or a settings editor
+// to save a newer INI. Only re-read when we are about to replace the file.
+async function replaceGameSettings(
+  transaction: FsrFiles, file: string, original: string | null, updated: string,
+) {
+  if (original === updated) return;
+  await transaction.replace(file, updated, false, {
+    before: original,
+    read: () => readGameSettings(file),
+  });
+}
+
 async function writeMakoRenderer(transaction: FsrFiles, game: ActiveGame) {
   const file = gameIniPath(game);
   const original = await readGameSettings(file);
   const updated = directX12Settings(original ?? "", game);
-  if (updated !== original) await transaction.replace(file, updated);
+  await replaceGameSettings(transaction, file, original, updated);
 }
 
 // The toggle and POE1 launch must never install, repair or remove FSR files.
@@ -533,9 +545,7 @@ export async function applyFsrLite(
         if (JSON.stringify(state) !== previousManifest)
           await transaction.replace(manifest, JSON.stringify(state));
         const updated = enableGameSettings(settings);
-        if (updated !== previousSettings) {
-          await transaction.replace(gameIni, updated);
-        }
+        await replaceGameSettings(transaction, gameIni, previousSettings, updated);
         await commit();
         return;
       }
@@ -679,11 +689,8 @@ export async function applyFsrLite(
           state.renderer,
         );
     }
-    if (
-      (enabled || mako || previousSettings !== null) &&
-      settings !== previousSettings
-    )
-      await transaction.replace(gameIni, settings);
+    if (enabled || mako || previousSettings !== null)
+      await replaceGameSettings(transaction, gameIni, previousSettings, settings);
     if (!enabled) await transaction.replace(manifest, null);
     await commit();
   } catch (error) {

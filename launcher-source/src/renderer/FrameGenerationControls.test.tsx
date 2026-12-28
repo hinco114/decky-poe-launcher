@@ -458,6 +458,32 @@ it("keeps a malformed manual repair revision out of IPC and submits a trimmed co
   expect(triggerForceRepair).toHaveBeenCalledWith("Kakao Games", "POE2", "1.2.4", undefined);
 });
 
+it.each([
+  ["POE1", "Kakao Games"], ["POE2", "GGG"],
+])("does not start POE2 Kakao using a different status for %s %s", async (gameId, serviceId) => {
+  const status = vi.fn()
+    .mockResolvedValueOnce({ gameId, serviceId, status: "idle" })
+    .mockResolvedValue({ gameId: "POE2", serviceId: "Kakao Games", status: "uninstalled" });
+  await mount("POE2", "Kakao Games", undefined, { getGameStatus: status });
+  expect(play().textContent).toContain("상태 다시 확인");
+  await click(play());
+  expect(start).not.toHaveBeenCalled();
+  expect(play().textContent).toContain("설치하기");
+});
+
+it("dismisses a service menu interrupted by a Kakao authentication lock", async () => {
+  await mount();
+  await click(button(".custom-dropdown-trigger"));
+  expect(button(".custom-dropdown-list")).not.toBeNull();
+  await act(async () => updateStatus({ gameId: "POE2", serviceId: "Kakao Games", status: "authenticating" }));
+  expect(button(".custom-dropdown-list")).toBeNull();
+  await act(async () => updateStatus({ gameId: "POE2", serviceId: "Kakao Games", status: "idle" }));
+  expect(button(".custom-dropdown-list")).toBeNull();
+  expect(button(".custom-dropdown-trigger").getAttribute("aria-expanded")).toBe("false");
+  await click(button(".custom-dropdown-trigger"));
+  expect(document.activeElement).toBe(button(".custom-dropdown-item.selected"));
+});
+
 it("waits for the selected installation status and retries an unsuccessful check", async () => {
   let finish!: (status: GameStatusState) => void;
   const pending = new Promise<GameStatusState>((done) => { finish = done; });

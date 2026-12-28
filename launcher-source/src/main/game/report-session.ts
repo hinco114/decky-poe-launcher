@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import path from "node:path";
 
 import { isConnectionDetail } from "./connection-summary";
+import { presentDeadlock } from "./failure-report";
 import {
   completeLogStart,
   readScriptLog,
@@ -270,6 +271,7 @@ export function clientSummary(
         !LogParser.isClientChat(line) &&
         !isConnectionDetail(line),
     );
+  const stalled = hints.some((line) => presentDeadlock.test(line));
   const crash = hints.some((line) =>
     /EXCEPTION_ACCESS_VIOLATION|unhandled exception|crash dump (?:written|saved)|fatal exception|segmentation fault|0xc0000005|0xc0000135/i.test(
       line,
@@ -286,15 +288,17 @@ export function clientSummary(
   const reason =
     elapsed < 3000
       ? "종료 확인 중"
-      : crash && (user || graceful)
+      : (crash || stalled) && (user || graceful)
         ? "종료 단서 혼재"
-        : crash
-          ? "충돌 의심 (예외 기록)"
-          : user
-            ? "사용자 종료 요청 기록 있음"
-            : graceful
-              ? "정상 종료 절차 확인 (Closing game gracefully)"
-              : "종료 원인 미확인";
+        : stalled
+          ? "화면 출력 교착 기록 (Present) · 종료 원인 미확인"
+          : crash
+            ? "충돌 의심 (예외 기록)"
+            : user
+              ? "사용자 종료 요청 기록 있음"
+              : graceful
+                ? "정상 종료 절차 확인 (Closing game gracefully)"
+                : "종료 원인 미확인";
   const quick =
     elapsed >= 3000 && !user && !graceful && run.ended - run.detected < 30000;
   return (

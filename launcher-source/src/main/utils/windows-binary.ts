@@ -6,9 +6,9 @@ import { readExact } from "./read-exact";
 // can still end halfway through a section or a certificate table. This is a
 // format/length check, not a check of the publisher or the file contents.
 export async function verifyWindowsBinary(file: string, size: number) {
-  const invalid = new Error(
+  const invalid = Object.assign(new Error(
     "다운로드한 실행 파일 형식이 올바르지 않습니다. 네트워크 연결을 확인하고 다시 시도해 주세요.",
-  );
+  ), { code: "INVALID_WINDOWS_BINARY" });
   if (size < 88) throw invalid;
   const handle = await fs.open(file, "r");
   try {

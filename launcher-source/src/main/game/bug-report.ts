@@ -21,7 +21,7 @@ import {
   logTimeKst,
   amdOnly,
 } from "./report-session";
-import { kakaoArguments } from "../../shared/report-description";
+import { kakaoArguments, maskCompactCredentials } from "../../shared/report-description";
 import { getLogHistory } from "../utils/logger";
 import { LogParser } from "../utils/LogParser";
 
@@ -210,14 +210,13 @@ function maskedLine(raw: string) {
     )
   )
     return "";
-  let msg = line
-    .slice(time.length)
+  let msg = maskCompactCredentials(line.slice(time.length))
     .replace(
       /\b[a-z][a-z0-9+.-]{1,15}(?::\/\/|%3a%2f%2f)[^\s'"]+/gi,
       hideLocation,
     )
     .replace(
-      /(?:[a-z]:[\\/]|\\\\|~[\\/]|\/(?:home|run|var|tmp|mnt|media|users|opt|usr|app|root|steam|storage)\/)[^'"\r\n]*?(?:\.(?:exe|dll|ggpk|so|js|txt|log)\b(?::\d+:\d+)?(?=[\s),:]|$)|(?=['"]|$))/gi,
+      /(?:[a-z]:[\\/]|\\\\|~[\\/]|\/(?:home|run|var|tmp|mnt|media|users|opt|usr|app|root|steam|storage)\/)[^\r\n]*?(?:\.(?:exe|dll|ggpk|so|js|txt|log)\b(?::\d+:\d+)?(?=[\s),:'"]|$)|(?=["'](?:[\s,):]|$)|$))/gi,
       hideLocation,
     )
     .replace(/(?:^|\s)(?:\/|\.{1,2}\/)[^\s]+/g, " […]")
@@ -225,7 +224,7 @@ function maskedLine(raw: string) {
     .replace(/[\w.+-]+@[^\s,;]+/gu, "[…]")
     .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b/g, "[…]")
     .replace(/(?:[\da-f]{0,4}:){3,7}[\da-f]{0,4}(?:%[\w.-]+)?/gi, "[…]")
-    .replace(/\b(?:\d[ -]?){9,}\b/g, "[…]")
+    .replace(/(?<!\w)\+?(?:[\d０-９][ .()-]{0,3}){8,}[\d０-９](?!\w)/g, "[…]")
     .replace(
       /\b[a-f0-9]{8}-[a-f0-9-]{27,}\b|(?=[\w+=/-]{32,})(?=[\w+=/-]{0,40}\d)[\w+=/-]{32,}/gi,
       "[…]",

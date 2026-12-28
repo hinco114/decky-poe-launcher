@@ -64,6 +64,38 @@ class Tests(unittest.TestCase):
             self.assertEqual(self.manager.matches({'Exe': '/bin/bash', 'LaunchOptions': options}),
                              token != 'unknown')
 
+    def test_migrate_legacy_decky_options_preserves_id_and_profiles(self):
+        m = self.manager
+        m.prepare_install('123')
+        self.register()
+        entry = self.registered_entry()
+        appid = entry['appid']
+        for prefixes in (['~/.lsfg'], [str(self.home / '.local/bin/mako-run')],
+                         ['$HOME/.local/bin/mako-launch', '~/.lsfg'], []):
+            with self.subTest(prefixes=prefixes):
+                entry['LaunchOptions'] = shlex.join([*prefixes, '%command%', str(m.wrapper)])
+                self.entries([entry])
+                self.assertTrue(m.status('123')['registered'])
+                self.assertEqual(m.prepare_remove('123')['appid'], appid)
+                reply = m.prepare_install('123')
+                self.assertEqual(reply['existing'], appid)
+                self.assertEqual(shlex.split(reply['options']),
+                                 [*m._steam_args()[:-1], *prefixes, '%command%'])
+                # We must not mark the migration complete while Steam still has old options.
+                self.assertTrue(m.finish_install('123', appid)['pending'])
+                entry['LaunchOptions'] = reply['options']
+                self.entries([entry])
+                self.assertTrue(m.finish_install('123', appid)['ok'])
+                self.assertEqual(m.prepare_install('123')['options'], reply['options'])
+
+    def test_legacy_shortcut_rejects_unrecognized_commands_and_arguments(self):
+        m = self.manager
+        for args in (['/other/command', '%command%', str(m.wrapper)],
+                     ['~/.lsfg', '%command%', '/other/script'],
+                     ['~/.lsfg', '%command%', str(m.wrapper), 'extra'],
+                     ['~/.lsfg', '%command%', '%command%', str(m.wrapper)]):
+            self.assertFalse(m.matches({'Exe': '/bin/bash', 'LaunchOptions': shlex.join(args)}))
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -159,9 +191,12 @@ class Tests(unittest.TestCase):
     def test_remove_recovers_install_interrupted_before_shortcut_registration(self):
         self.manager.prepare_install('123')
         self.assertIsNone(self.manager.prepare_remove('123')['appid'])
+        candidate = self.manager.base / '.launcher-update-next.json'
+        candidate.write_text('{}')
         self.manager.finish_remove('123', 0)
         self.assertFalse(self.manager.app.exists())
         self.assertFalse(self.manager.manifest('123').exists())
+        self.assertFalse(candidate.exists())
 
     def test_remove_after_interrupted_repair_cleans_old_runtime_and_keeps_other_artwork(self):
         m = self.manager
@@ -212,6 +247,22 @@ class Tests(unittest.TestCase):
             m.finish_remove('123', 0x90000001)
         self.assertTrue(m.wrapper.is_file())
 
+    def test_damaged_shortcut_records_cannot_hide_our_live_entry(self):
+        m = self.manager
+        m.prepare_install('123')
+        self.register()
+        target = m.account('123') / 'shortcuts.vdf'
+        saved = target.read_bytes()
+        duplicate = vdf([self.registered_entry(), {'appid': 0x90000002, 'Exe':'/bin/other'}])
+        for data in (saved[:-1], saved[:-1] + vdf([]), vdf([]) + saved,
+                     duplicate.replace(b'\x001\x00\x02appid', b'\x000\x00\x02appid')):
+            with self.subTest(length=len(data)):
+                target.write_bytes(data)
+                with self.assertRaisesRegex(ValueError, '형식'):
+                    m.finish_remove('123', 0x90000001)
+                self.assertTrue(m.wrapper.is_file())
+                self.assertTrue(m.manifest('123').is_file())
+
     def test_corrupt_marker_does_not_disable_removal_or_same_runtime_repair(self):
         m = self.manager
         m.prepare_install('123')
@@ -229,6 +280,24 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '버전'):
             m.prepare_install('123')
         self.assertEqual(asar.read_bytes(), b'possibly newer runtime')
+
+    def test_corrupt_account_record_can_be_rebuilt_but_cannot_authorize_removal(self):
+        m = self.manager
+        m.prepare_install('123')
+        self.register()
+        for data in (b'{', b'[]', b'{"appid":"incorrect"}', b'{"appid":123}', b'\xff'):
+            with self.subTest(data=data):
+                m.manifest('123').write_bytes(data)
+                status = m.status('123')
+                self.assertTrue(status['registered'])
+                self.assertFalse(status['managed'])
+                with self.assertRaisesRegex(ValueError, '관리 기록'):
+                    m.prepare_remove('123')
+                self.assertTrue(m.app.is_dir())
+                reply = m.prepare_install('123')
+                self.assertEqual(reply['existing'], 0x90000001)
+                self.assertTrue(m.finish_install('123', reply['existing'])['ok'])
+                self.assertTrue(m.status('123')['managed'])
 
     def test_busy_updater_blocks_install_and_removal_without_disturbing_runtime(self):
         m = self.manager
@@ -392,6 +461,73 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '필수 Steam 도구'):
             self.manager.prepare_install('123')
         self.assertFalse(self.manager.app.exists())
+
+    def test_empty_tool_files_do_not_count_as_installed(self):
+        m = self.manager
+        for tool in m.dependency_paths().values():
+            tool.write_bytes(b'')
+        self.assertEqual([d['installed'] for d in m.installation_dependencies('123')['dependencies']],
+                         [False, False])
+        with self.assertRaisesRegex(ValueError, '필수 Steam 도구'):
+            m.prepare_install('123')
+
+    def test_rechecks_tool_location_after_extraction_before_committing_wrapper(self):
+        m = self.manager
+        m.prepare_install('123')
+        self.register()
+        old = m.wrapper.read_bytes()
+        old_record = m.record('123')
+        from manager import extract_runtime
+        proton = m.dependency_paths()[3658110]
+        alternative = self.home / 'SD card/SteamLibrary'
+        def move_while_extracting(*args):
+            extract_runtime(*args)
+            moved = alternative / 'steamapps/common/Proton 10.0/proton'
+            moved.parent.mkdir(parents=True)
+            proton.replace(moved)
+            (m.steam / 'steamapps/libraryfolders.vdf').write_text('"path" "' + alternative.as_posix() + '"')
+        with patch('manager.extract_runtime', side_effect=move_while_extracting):
+            m.prepare_install('123')
+        self.assertNotEqual(old, m.wrapper.read_bytes())
+        self.assertIn(str(alternative), m.wrapper.read_text())
+        self.assertEqual(old_record['appid'], m.record('123')['appid'])
+
+    def test_tool_disappearing_during_extraction_keeps_prior_install(self):
+        m = self.manager
+        m.prepare_install('123')
+        self.register()
+        current = m.app / 'resources/app.asar'
+        current.write_bytes(b'prior installation')
+        from manager import extract_runtime
+        def unplug(*args):
+            extract_runtime(*args)
+            m.dependency_paths()[1628350].unlink()
+        with patch('manager.extract_runtime', side_effect=unplug), self.assertRaisesRegex(ValueError, '필수 Steam 도구'):
+            m.prepare_install('123')
+        self.assertEqual(current.read_bytes(), b'prior installation')
+        self.assertEqual(m.record('123')['phase'], 'installed')
+
+    def test_empty_launcher_scripts_are_reported_as_incomplete(self):
+        m = self.manager
+        m.prepare_install('123')
+        for file in (m.wrapper, m.base / 'launcher_updater.py', m.app / 'resources/launch_memory.py'):
+            with self.subTest(file=file.name):
+                original = file.read_bytes() if file.is_file() else None
+                file.write_bytes(b'')
+                self.assertFalse(m.status('123')['installed'])
+                if original is None: file.unlink()
+                else: file.write_bytes(original)
+        self.assertTrue(m.status('123')['installed'])
+
+    def test_empty_packaged_updater_cannot_replace_installed_one(self):
+        m = self.manager
+        m.prepare_install('123')
+        self.register()
+        (self.root / 'launcher_updater.py').write_bytes(b'')
+        with self.assertRaisesRegex(ValueError, '도우미'):
+            m.prepare_install('123')
+        self.assertEqual((m.base / 'launcher_updater.py').read_text(), 'fixture')
+        self.assertEqual(m.record('123')['phase'], 'installed')
 
     def test_fresh_install_creates_proton_parent_before_first_launch(self):
         self.assertFalse((self.manager.base / 'compatdata').exists())

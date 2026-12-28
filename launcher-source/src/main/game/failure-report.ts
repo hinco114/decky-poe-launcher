@@ -11,7 +11,14 @@ const names =
   /\b(?:D3D12Core\.dll|D3D12SDKLayers\.dll|dxgi\.dll|Content\.ggpk|PathOfExile(?:2)?(?:_x64)?(?:_KG)?\.exe|POE2?_Launcher\.exe|OptiScaler\.ini|amd_fidelityfx_(?:upscaler_|framegeneration_)?dx12\.dll)\b/i;
 const denied =
   /\b(?:EPERM|EACCES)\b|access (?:is )?denied|permission denied|0x80070005/i;
+// The client can report a stalled Present before logging in. This does not
+// identify the responsible Vulkan layer or prove that the process crashed.
+export const presentDeadlock =
+  /\bDeadlock detected with timeout \d{1,8}ms;\s*running graph nodes:\s*Present\b/i;
 const causes: [RegExp, string][] = [
+  [presentDeadlock, "화면 출력 교착 (Present)"],
+  [/게임 설정 파일이 변경되었습니다/, "게임 설정 파일 변경 충돌"],
+  [/\[TEXTURE\]\s+Insufficient VRAM\b/i, "그래픽 메모리 부족 경고"],
   [
     /\b(?:ENOSPC|EDQUOT)\b|no space left|disk full|error 112\b/i,
     "저장 공간·할당량 부족",
@@ -90,7 +97,11 @@ export function failed(stage: Stage, error: unknown, target = "", file = "") {
       : "";
   const detail = [
     where,
-    describe(text),
+    e?.code === "SETUP_INCOMPLETE"
+      ? "설치 파일 다운로드 미완료"
+      : e?.code === "INVALID_WINDOWS_BINARY"
+        ? "실행 파일 형식·크기 오류"
+        : describe(text),
     Number.isInteger(http) ? "HTTP " + Number(http) : "",
   ]
     .filter(Boolean)
@@ -161,13 +172,15 @@ export function findingRows(log: string) {
         label,
         line,
         signal,
-        priority: cache
-          ? 1
-          : patch || (file && access) || match[1] === "저장 공간·할당량 부족"
-            ? 3
-            : match[1] === "파일·경로 없음"
-              ? 0
-              : 2,
+        priority: match[0] === presentDeadlock
+          ? 4
+          : cache
+            ? 1
+            : patch || (file && access) || match[1] === "저장 공간·할당량 부족"
+              ? 3
+              : match[1] === "파일·경로 없음"
+                ? 0
+                : 2,
       });
   }
   return [...rows.values()].sort((a, b) => b.priority - a.priority).slice(0, 3);

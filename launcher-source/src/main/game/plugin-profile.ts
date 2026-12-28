@@ -1,7 +1,9 @@
 import { isUtf8 } from "node:buffer";
-import * as fs from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import * as fs from "node:fs/promises";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+
 import { parse, stringify } from "smol-toml";
 
 type Mode = "mako" | "lsfg";
@@ -46,10 +48,28 @@ async function replace(
   }
 }
 
+// Steam GameIDs exceed JS's safe integer range. Preserve the original numeric
+// token even when it belongs to an unrelated game in a shared JSON file.
+function keepLargeIds(
+  _key: string,
+  value: unknown,
+  context?: { source?: string },
+) {
+  if (typeof value !== "number" || Math.abs(value) <= Number.MAX_SAFE_INTEGER)
+    return value;
+  const source = context?.source;
+  if (!source || !("rawJSON" in JSON) || typeof JSON.rawJSON !== "function")
+    throw new Error("unsupported large numeric plugin setting");
+  const raw = JSON.rawJSON(source);
+  return { toString: () => source, toJSON: () => raw };
+}
+
 async function sidecar(file: string) {
   const before = await read(file);
   const data =
-    before === undefined ? { version: 1, profiles: {} } : JSON.parse(before);
+    before === undefined
+      ? { version: 1, profiles: {} }
+      : JSON.parse(before, keepLargeIds);
   if (
     data?.version !== 1 ||
     !data.profiles ||
@@ -78,7 +98,7 @@ export async function ensurePluginProfile(dir: string, mode: Mode, id: string) {
 // Run once before handing off to Proton. Never regenerate Decky's wrapper or
 // rewrite a profile when the plugin already owns the game's identity.
 async function prepareProfile(dir: string, mode: Mode, id: string) {
-  if (!/^[1-9]\d{0,9}$/.test(id) || Number(id) > 0xffffffff) return;
+  if (!/^[1-9]\d{0,9}$/.test(id) || Number(id) >= 0xffffffff) return;
   const file = join(dir, "conf.toml");
   const before = await read(file);
   if (before === undefined) return;
@@ -196,14 +216,38 @@ async function prepareProfile(dir: string, mode: Mode, id: string) {
     name,
     active_in: mako ? processes : [id],
   };
-  const after =
-    before + "\n" + stringify({ profile: [clone] }, { numbersAsFloat: true });
-  const check = parse(after, { integersAsBigInt: true });
+  // TOML cannot mix profile = [...] with [[profile]]. A nested array asks
+  // the serializer for an inline table, preserving types and escaped strings.
+  const inline = /^[ \t]*(?:profile|"profile"|'profile')[ \t]*=[ \t]*\[/m;
+  let after: string;
   if (
-    !Array.isArray(check.profile) ||
-    check.profile.length !== profiles.length + 1
-  )
-    throw new Error("invalid profile append");
+    config.profile !== undefined &&
+    inline.test(before) &&
+    !/^[ \t]*\[\[[ \t]*(?:profile|"profile"|'profile')[ \t]*\]\]/m.test(before)
+  ) {
+    const array = stringify({ profile: [[clone]] }, { numbersAsFloat: true });
+    const item = array.slice(array.indexOf("{"), array.lastIndexOf("}") + 1);
+    after = before.replace(inline, (opening) => opening + item + ",");
+    const check = parse(after, { integersAsBigInt: true });
+    // A declaration lookalike could occur in a comment or multiline string.
+    if (
+      !Array.isArray(check.profile) ||
+      check.profile.length !== profiles.length + 1
+    )
+      throw new Error("invalid inline profile insert");
+    check.profile.shift();
+    if (!isDeepStrictEqual(check, config))
+      throw new Error("invalid inline profile insert");
+  } else {
+    after =
+      before + "\n" + stringify({ profile: [clone] }, { numbersAsFloat: true });
+    const check = parse(after, { integersAsBigInt: true });
+    if (
+      !Array.isArray(check.profile) ||
+      check.profile.length !== profiles.length + 1
+    )
+      throw new Error("invalid profile append");
+  }
   changes.push({ file, before, after });
 
   // Commit the renderer config last. Roll back only our own unchanged writes.
