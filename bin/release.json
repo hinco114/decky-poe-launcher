@@ -1,8 +1,9 @@
 {
-  "version": "1.4.2-sd.47",
-  "build": 31,
-  "sha256": "4e7c86445addf59ebfe23a5c903016e468a14b8718e523ae8eac5a5cb870ca9c",
+  "version": "1.4.2-sd.48",
+  "build": 32,
+  "sha256": "645f46484352450449cc0311e9efd50c037f4e0a3d713307b72d878a59e07750",
   "features": [
+    "Separate POE1 and POE2 game removal with confirmation and recovery checks",
     "Electron exit and automatic return during gameplay",
     "Steam-selected Proton for launcher and game",
     "Use Decky frame generation profiles",

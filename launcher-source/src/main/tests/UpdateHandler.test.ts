@@ -25,6 +25,7 @@ const mocks = vi.hoisted(() => ({
   portableCheck: vi.fn(),
   portableDownload: vi.fn(),
   portableRestart: vi.fn(),
+  cleanup: vi.fn(),
   axiosIsAxiosError: vi.fn(),
   logger: {
     log: vi.fn(),
@@ -68,7 +69,7 @@ vi.mock("../utils/logger", () => ({
 vi.mock("../utils/powershell", () => ({
   PowerShellManager: {
     getInstance: vi.fn(() => ({
-      cleanup: vi.fn(),
+      cleanup: mocks.cleanup,
     })),
   },
 }));
@@ -101,6 +102,27 @@ describe("UpdateHandler", () => {
     await triggerUpdateCheck({ ...context, isLauncherBusy: () => true }, true);
     expect(mocks.axiosGet).not.toHaveBeenCalled();
     expect(mocks.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("protects the native registry session during removal (silent %s)", async (isSilent) => {
+    const { UpdateInstallHandler } = await loadUpdateHandler();
+    const send = vi.fn();
+    let busy = true;
+    const launcher = {
+      mainWindow: { isDestroyed: () => false, webContents: { send } },
+      isLauncherBusy: () => busy,
+    } as unknown as AppContext;
+    const restart = () => UpdateInstallHandler.handle({ payload: { isSilent } } as never, launcher);
+    await restart();
+    expect(mocks.cleanup).not.toHaveBeenCalled();
+    expect(mocks.autoUpdater.quitAndInstall).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledWith("update-status-change", {
+      state: "error", isSilent: false, message: expect.stringContaining("진행 중인 작업"),
+    });
+    busy = false;
+    await restart();
+    expect(mocks.cleanup).toHaveBeenCalledOnce();
+    expect(mocks.autoUpdater.quitAndInstall).toHaveBeenCalledExactlyOnceWith(isSilent, true);
   });
 
   it.each(["automatic", "manual"] as const)(

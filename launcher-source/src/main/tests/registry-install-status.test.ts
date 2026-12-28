@@ -2,8 +2,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DEFAULT_CONFIG } from "../../shared/config";
 import { ACTIVE_GAMES, SERVICE_CHANNELS } from "../../shared/types";
+import { eventBus } from "../events/EventBus";
+import { EventType } from "../events/types";
 import {
+  checkInstallPathEdits,
   clearGameInstallPath,
+  clearRemovedGamePaths,
   GAME_INSTALL_REGISTRY_MAP,
   getGameInstallPath,
   getGameInstallPathDiagnostics,
@@ -19,6 +23,7 @@ import type { ChildProcess } from "node:child_process";
 
 const mocks = vi.hoisted(() => ({
   execFile: vi.fn(),
+  lstat: vi.fn(),
   stat: vi.fn(),
   realpath: vi.fn(),
   scan: vi.fn(),
@@ -40,6 +45,7 @@ vi.mock("node:fs/promises", () => ({
   stat: mocks.stat,
   realpath: mocks.realpath,
   default: {
+    lstat: mocks.lstat,
     stat: mocks.stat,
   },
 }));
@@ -64,6 +70,7 @@ vi.mock("../context-provider", () => ({
     get: mocks.contextProviderGet,
   },
 }));
+vi.mock("../events/EventBus", () => ({ eventBus: { emit: vi.fn() } }));
 
 vi.mock("../utils/powershell", () => ({
   PowerShellManager: {
@@ -82,8 +89,8 @@ vi.mock("../utils/steamdeck-scan", () => ({
 
 type RegQueryCallback = (
   error: (Error & { code?: number | string }) | null,
-  stdout: string,
-  stderr: string,
+  stdout: string | Buffer,
+  stderr: string | Buffer,
 ) => void;
 
 type RegQueryImplementation = (
@@ -100,6 +107,7 @@ const mockRegQuery = (implementation: RegQueryImplementation) => {
 describe("registry install status", () => {
   beforeEach(() => {
     mocks.execFile.mockReset();
+    mocks.lstat.mockReset().mockRejectedValue(Object.assign(new Error("missing"), { code: "ENOENT" }));
     mocks.stat.mockReset();
     mocks.realpath.mockReset();
     mocks.scan.mockReset().mockResolvedValue(null);
@@ -187,6 +195,92 @@ HKEY_CURRENT_USER\\Software\\DaumGames\\POE2
     expect(mocks.loggerWarn).toHaveBeenCalledWith(
       expect.stringContaining("error=PowerShell threw"),
     );
+  });
+
+  describe("registry fallback without PowerShell", () => {
+    const missing = "ERROR: The system was unable to find the specified registry key or value.";
+    const header = "HKEY_CURRENT_USER\\Software\\DaumGames\\POE2";
+    const failure = Object.assign(new Error("reg.exe failed"), { code: 1 });
+    const registry = async () => (await getGameInstallPathDiagnostics("Kakao Games", "POE2")).registry;
+    beforeEach(() => {
+      mocks.powershellExecute.mockRejectedValue(new Error("no PowerShell"));
+    });
+
+    it.each([
+      ["", "ERROR: Access is denied."],
+      ["reg: Unable to access or create the specified registry key", ""],
+      ["", "오류: 액세스가 거부되었습니다."],
+      ["", ""],
+      ["", "unrecognized error"],
+      ["ERROR: Missing key", "ERROR: Access is denied."],
+    ])("does not infer absence from exit 1 with %j / %j", async (stdout, stderr) => {
+      mockRegQuery((_command, _args, _options, callback) => {
+        callback(failure, stdout, stderr);
+        return {} as ChildProcess;
+      });
+      expect(await registry()).toMatchObject({ state: "read-failed", path: null });
+      expect(mocks.execFile).toHaveBeenCalledOnce();
+      expect(await getGameInstallationStatus("Kakao Games", "POE2")).toBe("unknown");
+    });
+
+    it.each(["", header, "bad reply", "Other REG_SZ D:\\Game", "InstallPath REG_BINARY 01"])(
+      "rejects malformed successful /v responses %j", async output => {
+        mockRegQuery((_command, _args, _options, callback) => {
+          callback(null, output, "");
+          return {} as ChildProcess;
+        });
+        expect((await registry()).state).toBe("read-failed");
+      },
+    );
+
+    it.each([
+      ["", missing],
+      ["", "ERROR: Missing key"],
+      ["reg: Unable to find the specified registry key\r\n", ""],
+      ["reg: 지정한 레지스트리 키를 찾을 수 없습니다", ""],
+      // The same Wine response encoded as CP949 on a redirected pipe.
+      [Buffer.from("7265673a20c1f6c1a4c7d120b7b9c1f6bdbac6aeb8ae20c5b0b8a620c3a3c0bb20bcf620bef8bdc0b4cfb4d9", "hex"), ""],
+    ])("accepts an explicit missing key in %j / %j", async (stdout, stderr) => {
+      mockRegQuery((_command, _args, _options, callback) => {
+        callback(failure, stdout, stderr);
+        return {} as ChildProcess;
+      });
+      expect((await registry()).state).toBe("key-missing");
+    });
+
+    it.each([
+      ["reg: Unable to find the specified registry value", "", "value-missing"],
+      ["reg: 지정한 레지스트리 값을 찾을 수 없습니다.", "\r\n", "value-missing"],
+      ["reg: 지정한 레지스트리 값을 찾을 수 없습니다", header + "\\Options", "value-missing"],
+      ["reg: Unable to find the specified registry value", header + "\\", "read-failed"],
+      ["reg: Unable to find the specified registry value", header + "Other\\Options", "read-failed"],
+      ["reg: Unable to find the specified registry value", header + "\\Options\ninvalid", "read-failed"],
+      ["reg: Unable to find the specified registry value", header + "\n InstallPath REG_SZ D:\\New", "found"],
+      ["reg: Unable to find the specified registry key", "", "read-failed"],
+      [missing, "", "read-failed"],
+    ])("distinguishes empty Wine keys after %j followed by %j", async (message, listing, state) => {
+      mockRegQuery((_command, args, _options, callback) => {
+        if (args.includes("/v")) callback(failure, message, "");
+        else callback(null, listing, "");
+        return {} as ChildProcess;
+      });
+      expect((await registry()).state).toBe(state);
+    });
+
+    it.each([
+      ["", "ERROR: Access is denied.", "read-failed"],
+      ["", "reg: Unable to find the specified registry value", "read-failed"],
+      ["unexpected", "", "read-failed"],
+      [header + "\n Other REG_SZ D:\\Other", "", "value-missing"],
+      [header + "\n InstallPath REG_SZ D:\\New", "", "found"],
+    ])("validates the key listing after a missing value %j / %j", async (stdout, stderr, state) => {
+      mockRegQuery((_command, args, _options, callback) => {
+        if (args.includes("/v")) callback(failure, "", missing);
+        else callback(stderr ? failure : null, stdout, stderr);
+        return {} as ChildProcess;
+      });
+      expect((await registry()).state).toBe(state);
+    });
   });
 
   it("returns uninstalled when the registry value is absent", async () => {
@@ -404,6 +498,104 @@ HKEY_CURRENT_USER\\Software\\DaumGames\\POE2
     expect(mocks.setConfigWithEvent).toHaveBeenCalledWith("gameInstallPaths", {
       ...paths, "Kakao Games": { POE1: "C:\\One", POE2: "C:\\Two" },
     });
+  });
+
+  it.each(["config", "registry"])("blocks %s recovery across restarts until the files are restored", async source => {
+    const folder = "C:\\Games\\POE2";
+    const paths = { "Kakao Games": { POE1: "", POE2: source === "config" ? folder : "" },
+      GGG: { POE1: "", POE2: "" } };
+    mocks.contextProviderGet.mockReturnValue(createContext(paths));
+    mocks.powershellExecute.mockResolvedValue({
+      code: 0, stdout: source === "config" ? "__REG_KEY_MISSING__" : folder, stderr: "",
+    });
+    mocks.lstat.mockResolvedValue({ isDirectory: () => true });
+    mocks.stat.mockResolvedValue({ isFile: () => true, size: 1024 });
+    const diagnostic = await getGameInstallPathDiagnostics("Kakao Games", "POE2");
+    expect(diagnostic[source as "config" | "registry"]).toMatchObject({ verification: "unknown", recoveryPending: true });
+    expect(await getGameInstallationStatus("Kakao Games", "POE2")).toBe("unknown");
+    expect(await getGameInstallPath("Kakao Games", "POE2")).toBeNull();
+    expect(mocks.scan).not.toHaveBeenCalled();
+    expect(mocks.setConfigWithEvent).not.toHaveBeenCalled();
+    mocks.lstat.mockRejectedValue(Object.assign(new Error("cleared"), { code: "ENOENT" }));
+    expect(await getGameInstallationStatus("Kakao Games", "POE2")).toBe("installed");
+  });
+
+  it.each(["config", "registry"] as const)("keeps a %s registration with an unreadable recovery marker", async source => {
+    const folder = "D:\\Games\\POE2";
+    const paths = { "Kakao Games": { POE1: "", POE2: source === "config" ? folder : "" },
+      GGG: { POE1: "", POE2: "" } };
+    mocks.contextProviderGet.mockReturnValue(createContext(paths));
+    mocks.powershellExecute.mockResolvedValue({
+      code: 0, stdout: source === "config" ? "__REG_KEY_MISSING__" : folder, stderr: "",
+    });
+    mocks.scan.mockResolvedValue("E:\\Games\\POE2");
+    mocks.lstat.mockRejectedValue(Object.assign(new Error("PRIVATE"), { code: "EACCES" }));
+    const diag = await getGameInstallPathDiagnostics("Kakao Games", "POE2");
+    expect(diag[source]).toMatchObject({ verification: "unknown", recoveryCheckFailed: true });
+    expect(diag[source].error).not.toContain("PRIVATE");
+    expect(diag[source].recoveryPending).toBeUndefined();
+    expect(await getGameInstallPath("Kakao Games", "POE2")).toBeNull();
+    expect(mocks.scan).not.toHaveBeenCalled();
+    expect((await clearGameInstallPath("Kakao Games", "POE2", source)).ok).toBe(false);
+    mocks.lstat.mockResolvedValue({ isDirectory: () => true });
+    expect((await clearGameInstallPath("Kakao Games", "POE2", source)).ok).toBe(false);
+    expect(mocks.setConfigWithEvent).not.toHaveBeenCalled();
+    expect(mocks.powershellExecute.mock.calls.some(([s]) => s.includes("Remove-ItemProperty"))).toBe(false);
+  });
+
+  it.each(["config", "registry"] as const)("does not select another prefix if %s recovery starts during a scan", async source => {
+    const folder = "D:\\Games\\POE2";
+    const other = "E:\\Games\\POE2";
+    const paths = { "Kakao Games": { POE1: "", POE2: source === "config" ? folder : "" },
+      GGG: { POE1: "", POE2: "" } };
+    mocks.contextProviderGet.mockReturnValue(createContext(paths));
+    mocks.powershellExecute.mockResolvedValue({
+      code: 0, stdout: source === "config" ? "__REG_KEY_MISSING__" : folder, stderr: "",
+    });
+    const missing = () => { throw Object.assign(new Error("missing"), {code: "ENOENT"}); };
+    mocks.stat.mockImplementation(async file => file.startsWith(other) ? { isFile: () => true, size: 32 } : missing());
+    mocks.scan.mockImplementationOnce(async () => {
+      mocks.lstat.mockImplementation(async file => file.startsWith(folder) ? {} : missing());
+      return other;
+    });
+    expect(await getGameInstallPath("Kakao Games", "POE2")).toBeNull();
+    expect(mocks.setConfigWithEvent).not.toHaveBeenCalled();
+  });
+
+  it("does not certify an old config if the selection changes during a slow registry query", async () => {
+    const paths = { "Kakao Games": { POE1: "", POE2: "D:\\Games\\POE2" }, GGG: { POE1: "", POE2: "" }};
+    mocks.contextProviderGet.mockReturnValue(createContext(paths));
+    mocks.stat.mockResolvedValue({ isFile: () => true, size: 64 });
+    mocks.powershellExecute.mockImplementation(async () => {
+      paths["Kakao Games"].POE2 = "E:\\POE2";
+      return { code: 0, stdout: "__REG_KEY_MISSING__", stderr: "" };
+    });
+    await expect(getGameInstallPathDiagnostics("Kakao Games", "POE2")).rejects.toThrow("경로");
+  });
+
+  it("prevents bulk configuration changes from erasing a recovery reference", async () => {
+    const previous = { GGG: { POE2: "D:\\POE2" } };
+    mocks.lstat.mockResolvedValue({});
+    await expect(checkInstallPathEdits(previous, undefined)).rejects.toThrow(".poe-remove-recovery");
+    await expect(checkInstallPathEdits(previous, {GGG: {POE2: "C:\\POE2"}})).rejects.toThrow(".poe-remove-recovery");
+    await expect(checkInstallPathEdits(previous, {GGG: {...previous.GGG, POE1: "D:\\POE1"}})).resolves.toBeUndefined();
+    expect(mocks.lstat).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses manual replacement of a path that still holds recovery links", async () => {
+    const folder = "D:\\Games\\POE2";
+    mocks.contextProviderGet.mockReturnValue(createContext({
+      "Kakao Games": { POE1: "", POE2: folder }, GGG: { POE1: "", POE2: "" },
+    }));
+    mocks.powershellExecute.mockResolvedValue({ code: 0, stdout: "__REG_KEY_MISSING__", stderr: "" });
+    mocks.lstat.mockImplementation(async file => {
+      if (file.startsWith(folder)) return {};
+      throw Object.assign(new Error("missing"), {code: "ENOENT"});
+    });
+    mocks.stat.mockResolvedValue({ isFile: () => true, size: 64 });
+    expect(await setGameInstallPath("Kakao Games", "POE2", "E:\\POE2"))
+      .toMatchObject({ ok: false, error: expect.stringContaining(".poe-remove-recovery") });
+    expect(mocks.setConfigWithEvent).not.toHaveBeenCalled();
   });
 
   it("uses a configured install path before checking the registry", async () => {
@@ -755,6 +947,32 @@ HKEY_CURRENT_USER\\Software\\DaumGames\\POE2
     expect(diagnostics.isPathConflictAcknowledged).toBe(true);
   });
 
+  it.each(["marker", "registration", "permission"])("preserves a late %s change during registry sync", async reason => {
+    const paths = { "Kakao Games": { POE1: "", POE2: "D:\\POE2" }, GGG: { POE1: "", POE2: "" }};
+    const registered = "E:\\POE2";
+    mocks.contextProviderGet.mockReturnValue(createContext(paths));
+    let checks = 0;
+    mocks.stat.mockImplementation(async file => {
+      if (file === "D:\\POE2\\PathOfExile_KG.exe") checks++;
+      return { isFile: () => true, size: 64 };
+    });
+    mocks.lstat.mockImplementation(async file => {
+      if (file.startsWith(registered) && checks >= 2) {
+        if (reason === "marker") return {};
+        if (reason === "permission") throw Object.assign(new Error("PRIVATE"), {code: "EACCES"});
+      }
+      throw Object.assign(new Error("missing"), {code: "ENOENT"});
+    });
+    mocks.powershellExecute.mockImplementation(async () => ({
+      code: 0, stderr: "", stdout: reason === "registration" && checks >= 2 ? "F:\\POE2" : registered,
+    }));
+    const result = await resolveGameInstallPathConflict("Kakao Games", "POE2", "sync-registry");
+    expect(checks).toBeGreaterThanOrEqual(2);
+    expect(result.ok).toBe(false);
+    expect(mocks.powershellExecute.mock.calls.some(([s]) => s.includes("New-ItemProperty"))).toBe(false);
+    expect(mocks.setConfigWithEvent).not.toHaveBeenCalled();
+  });
+
   it("updates the registry install path from the launcher config path", async () => {
     const configPath = String.raw`C:\Games\Path of Exile 2`;
     const registryPath = String.raw`D:\Games\Path of Exile 2`;
@@ -772,6 +990,7 @@ HKEY_CURRENT_USER\\Software\\DaumGames\\POE2
     );
     mocks.stat.mockResolvedValue({ isFile: () => true });
     mocks.powershellExecute
+      .mockResolvedValueOnce({ stdout: registryPath, stderr: "", code: 0 })
       .mockResolvedValueOnce({
         stdout: registryPath,
         stderr: "",
@@ -796,12 +1015,12 @@ HKEY_CURRENT_USER\\Software\\DaumGames\\POE2
 
     expect(result.ok).toBe(true);
     expect(mocks.powershellExecute).toHaveBeenNthCalledWith(
-      2,
+      3,
       expect.stringContaining("New-ItemProperty"),
       false,
     );
     expect(mocks.powershellExecute).toHaveBeenNthCalledWith(
-      2,
+      3,
       expect.stringContaining(configPath),
       false,
     );
@@ -954,8 +1173,9 @@ HKEY_CURRENT_USER\\Software\\DaumGames\\POE2
       }),
     );
     mocks.powershellExecute
+      .mockResolvedValueOnce({ stdout: installPath, stderr: "", code: 0 })
       .mockResolvedValueOnce({
-        stdout: "",
+        stdout: "__REG_VALUE_REMOVED__",
         stderr: "",
         code: 0,
       })
@@ -976,6 +1196,197 @@ HKEY_CURRENT_USER\\Software\\DaumGames\\POE2
       expect.stringContaining("Remove-ItemProperty"),
       false,
     );
+  });
+
+  describe("clearRemovedGamePaths", () => {
+    const service = "Kakao Games";
+    const title = "POE2";
+    const configPath = "D:\\Games\\Path of Exile 2";
+    const registryPath = "Z:\\mnt\\Games\\Path of Exile 2";
+    const saved = { configPath, registryPath, resolvedAt: 123 };
+    const snapshot = {
+      serviceId: service,
+      gameId: title,
+      executableName: "PathOfExile_KG.exe",
+      config: { source: "config", path: configPath, verification: "valid", state: "found" },
+      registry: {
+        source: "registry", path: registryPath, verification: "valid", state: "found",
+        registryPath: GAME_INSTALL_REGISTRY_MAP[service][title].path,
+        registryValueName: "InstallPath",
+      },
+      hasPathConflict: false,
+      isPathConflictAcknowledged: false,
+      recommendedSource: null,
+    } as const;
+    const paths = {
+      [service]: { POE1: "D:/Other/", POE2: configPath },
+      GGG: { POE1: "", POE2: "G:\\Games\\Path of Exile 2" },
+    };
+    const resolutions = {
+      [service]: { POE1: saved, POE2: saved },
+      GGG: { POE1: null, POE2: saved },
+    };
+    const read = (stdout: string) => ({ stdout, code: 0, stderr: "" });
+    const remove = () => clearRemovedGamePaths(service, title, snapshot);
+    beforeEach(() => {
+      paths[service].POE2 = configPath;
+      mocks.contextProviderGet.mockReturnValue(createContext(paths, resolutions));
+      mocks.powershellExecute.mockResolvedValue(read(registryPath));
+    });
+
+    it("keeps both registrations if a new installation appears during the last registry read", async () => {
+      const check = vi.fn().mockResolvedValue(false);
+      expect(await clearRemovedGamePaths(service, title, snapshot, check)).toBe(false);
+      expect(check).toHaveBeenCalledOnce();
+      expect(mocks.powershellExecute).toHaveBeenCalledOnce();
+      expect(mocks.setConfigWithEvent).not.toHaveBeenCalled();
+    });
+
+    it("clears only the removed title, comparing each drive alias to its own snapshot", async () => {
+      paths[service].POE2 = "d:/Games/Path of Exile 2/";
+      mocks.powershellExecute
+        .mockResolvedValueOnce(read("z:/mnt/Games/Path of Exile 2/"))
+        .mockResolvedValueOnce(read("__REG_VALUE_REMOVED__"));
+      expect(await remove()).toBe(true);
+      const script = mocks.powershellExecute.mock.calls[1][0];
+      expect(script).toContain("DaumGames\\POE2");
+      expect(script).toContain("Remove-ItemProperty");
+      expect(mocks.powershellExecute.mock.invocationCallOrder[1])
+        .toBeLessThan(mocks.setConfigWithEvent.mock.invocationCallOrder[0]);
+      expect(mocks.setConfigWithEvent.mock.calls).toEqual([
+        ["gameInstallPaths", { ...paths, [service]: { ...paths[service], POE2: "" } },
+          { serviceId: service, gameId: title }],
+        ["gameInstallPathConflictResolutions", { ...resolutions, [service]: { POE1: saved, POE2: null } }],
+      ]);
+      expect(mocks.stat).not.toHaveBeenCalled();
+      expect(mocks.scan).not.toHaveBeenCalled();
+    });
+
+    it("never deletes a replacement or a new registry value after a config-only removal", async () => {
+      mocks.powershellExecute.mockResolvedValue(read(configPath));
+      expect(await remove()).toBe(false);
+      expect(await clearRemovedGamePaths(service, title, {
+        ...snapshot, registry: { ...snapshot.registry, state: "value-missing", path: null },
+      })).toBe(false);
+      expect(mocks.powershellExecute).toHaveBeenCalledTimes(2);
+      expect(mocks.setConfigWithEvent).not.toHaveBeenCalled();
+    });
+
+    it("skips a missing registry slot and clears only the saved path and resolution", async () => {
+      mocks.powershellExecute.mockResolvedValue(read("__REG_VALUE_MISSING__"));
+      expect(await clearRemovedGamePaths(service, title, {
+        ...snapshot, registry: { ...snapshot.registry, state: "value-missing", path: null },
+      })).toBe(true);
+      expect(mocks.powershellExecute).toHaveBeenCalledTimes(1);
+      expect(mocks.setConfigWithEvent).toHaveBeenCalledTimes(2);
+    });
+
+    it("preserves a config edit during registry deletion and reports partial cleanup", async () => {
+      mocks.powershellExecute
+        .mockResolvedValueOnce(read(registryPath))
+        .mockImplementationOnce(async () => {
+          paths[service].POE2 = registryPath;
+          return read("__REG_VALUE_REMOVED__");
+        });
+      expect(await remove()).toBe(false);
+      expect(mocks.setConfigWithEvent).not.toHaveBeenCalled();
+    });
+
+    it("stops if PowerShell reports no deletion and never retries without the guard", async () => {
+      mocks.powershellExecute
+        .mockResolvedValueOnce(read(registryPath))
+        .mockResolvedValueOnce(read(""));
+      expect(await remove()).toBe(false);
+      expect(mocks.execFile).not.toHaveBeenCalled();
+      expect(mocks.setConfigWithEvent).not.toHaveBeenCalled();
+    });
+
+    it("reports a failed config write and preserves the conflict resolution", async () => {
+      mocks.powershellExecute
+        .mockResolvedValueOnce(read(registryPath))
+        .mockResolvedValueOnce(read("__REG_VALUE_REMOVED__"));
+      mocks.setConfigWithEvent.mockImplementationOnce(() => { throw new Error("ENOSPC"); });
+      expect(await remove()).toBe(false);
+      expect(mocks.setConfigWithEvent).toHaveBeenCalledTimes(1);
+      expect(mocks.setConfigWithEvent).toHaveBeenCalledWith("gameInstallPaths", expect.anything(),
+        { serviceId: service, gameId: title });
+    });
+
+    it("deletes only the matching registry value on Wine when config was empty", async () => {
+      paths[service].POE2 = "";
+      mocks.powershellExecute.mockRejectedValue(new Error("no PowerShell"));
+      mockRegQuery((_command, _args, _options, callback) => {
+        callback(null, "InstallPath REG_SZ " + registryPath, "");
+        return {} as ChildProcess;
+      });
+      expect(await clearRemovedGamePaths(service, title, {
+        ...snapshot, config: { ...snapshot.config, state: "empty", path: null },
+      })).toBe(true);
+      expect(mocks.execFile.mock.calls.map((call) => call[1]).filter((args) => args[0] === "delete"))
+        .toEqual([["delete", "HKCU\\Software\\DaumGames\\POE2", "/v", "InstallPath", "/f"]]);
+      expect(mocks.setConfigWithEvent).not.toHaveBeenCalledWith("gameInstallPaths", expect.anything());
+    });
+
+    it("keeps new files registered if they appear while Wine reads the same path again", async () => {
+      mocks.powershellExecute.mockRejectedValue(new Error("no PowerShell"));
+      const commands: string[] = [];
+      mockRegQuery((_command, args, _options, callback) => {
+        commands.push(args[0]);
+        callback(null, "InstallPath REG_SZ " + registryPath, "");
+        return {} as ChildProcess;
+      });
+      const unchanged = async () => commands.length < 2;
+      expect(await clearRemovedGamePaths(service, title, snapshot, unchanged)).toBe(false);
+      expect(commands).toEqual(["query", "query"]);
+      expect(mocks.setConfigWithEvent).not.toHaveBeenCalled();
+    });
+
+    it("does not remove a replacement detected by the Wine fallback's last query", async () => {
+      mocks.powershellExecute.mockRejectedValue(new Error("no PowerShell"));
+      const commands: string[] = [];
+      mockRegQuery((_command, args, _options, callback) => {
+        commands.push(args[0]);
+        const path = commands.length === 1 ? registryPath : configPath;
+        callback(null, "InstallPath REG_SZ " + path, "");
+        return {} as ChildProcess;
+      });
+      expect(await remove()).toBe(false);
+      expect(commands).toEqual(["query", "query"]);
+      expect(mocks.setConfigWithEvent).not.toHaveBeenCalled();
+    });
+
+    it("rejects mismatched or conflicting snapshots without a registry operation", async () => {
+      expect(await clearRemovedGamePaths(service, "POE1", snapshot)).toBe(false);
+      expect(await clearRemovedGamePaths(service, title, { ...snapshot, hasPathConflict: true })).toBe(false);
+      expect(await clearRemovedGamePaths(service, title, {
+        ...snapshot, registry: { ...snapshot.registry, registryPath: GAME_INSTALL_REGISTRY_MAP[service].POE1.path },
+      })).toBe(false);
+      expect(mocks.powershellExecute).not.toHaveBeenCalled();
+      expect(mocks.setConfigWithEvent).not.toHaveBeenCalled();
+    });
+
+    it.each(["", "__REG_VALUE_FOUND__", "__REG_KEY_MISSING__\nAccess denied"])(
+      "preserves the saved path on an incomplete PowerShell read %j", async output => {
+        mocks.powershellExecute.mockResolvedValue(read(output));
+        expect(await clearRemovedGamePaths(service, title, {
+          ...snapshot, registry: { ...snapshot.registry, state: "value-missing", path: null },
+        })).toBe(false);
+        expect(mocks.setConfigWithEvent).not.toHaveBeenCalled();
+      },
+    );
+
+    it("preserves the config-only snapshot if Wine cannot verify absence", async () => {
+      mocks.powershellExecute.mockRejectedValue(new Error("no PowerShell"));
+      mockRegQuery((_command, _args, _options, callback) => {
+        callback(Object.assign(new Error("denied"), { code: "1" }), "", "ERROR: Access is denied.");
+        return {} as ChildProcess;
+      });
+      expect(await clearRemovedGamePaths(service, title, {
+        ...snapshot, registry: { ...snapshot.registry, state: "key-missing", path: null },
+      })).toBe(false);
+      expect(mocks.setConfigWithEvent).not.toHaveBeenCalled();
+      expect(mocks.execFile).toHaveBeenCalledOnce();
+    });
   });
 
   it("logs both configured path and registry diagnostics when both fail", async () => {
@@ -1036,6 +1447,31 @@ HKEY_CURRENT_USER\\Software\\DaumGames\\POE2
       expect.stringContaining("PathOfExile_KG.exe missing"),
     );
   });
+
+  it.each(["idle", "uninstalled", "install_check_blocked"])(
+    "publishes %s for an explicit recovery recheck only", async (expected) => {
+      const context = createContext({
+        ...DEFAULT_CONFIG.gameInstallPaths,
+        "Kakao Games": { POE1: "", POE2: "C:\\Games\\POE2" },
+      });
+      mocks.contextProviderGet.mockReturnValue(context);
+      mocks.powershellExecute.mockResolvedValue({ stdout: "__REG_KEY_MISSING__", code: 0, stderr: "" });
+      mocks.lstat.mockResolvedValue({});
+      vi.mocked(eventBus.emit).mockClear();
+      const original = await getGameInstallPathDiagnostics("Kakao Games", "POE2");
+      expect(original.config.recoveryPending).toBe(true);
+      expect(eventBus.emit).not.toHaveBeenCalled();
+      const missing = Object.assign(new Error("missing"), { code: "ENOENT" });
+      if (expected !== "install_check_blocked") mocks.lstat.mockRejectedValue(missing);
+      if (expected === "idle") mocks.stat.mockResolvedValue({ isFile: () => true, size: 100 });
+      else mocks.stat.mockRejectedValue(missing);
+      await getGameInstallPathDiagnostics("Kakao Games", "POE2", true);
+      expect(eventBus.emit).toHaveBeenCalledExactlyOnceWith(
+        EventType.GAME_STATUS_CHANGE, context,
+        expect.objectContaining({ gameId: "POE2", serviceId: "Kakao Games", status: expected }),
+      );
+    },
+  );
 
   it("defines registry and cached config slots for every supported service/game", () => {
     expect(Object.keys(GAME_INSTALL_REGISTRY_MAP).sort()).toEqual(

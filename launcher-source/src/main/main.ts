@@ -58,6 +58,7 @@ import {
   GAME_INSTALL_STATUS_CONTEXTS,
   reconcileGameInstallStatus,
 } from "./game/GameInstallStatusReconciler";
+import { GameRemoval } from "./game/GameRemoval";
 import { GameSessionTracker } from "./game/GameSessionTracker";
 import { isGameSetupActive, runGameSetupInstaller, withInstallPathChange } from "./game/GameSetupInstaller";
 import { releaseIdleHeap } from "./game/idle-heap";
@@ -67,7 +68,7 @@ import {
   launchKakaoGameDirect,
   preparePCVerification,
 } from "./game/KakaoDirectLaunch";
-import { GameUi, loadLauncherPage, releaseHiddenLaunchWindows, startInTray } from "./game/launch-memory";
+import { GameUi, hasActiveReservations, loadLauncherPage, releaseHiddenLaunchWindows, startInTray } from "./game/launch-memory";
 import { ensureOfficialStarter } from "./game/official-starter";
 import { pendingOpti, selectOpti } from "./game/opti-diagnostics";
 import { playingClient } from "./game/report-session";
@@ -133,6 +134,7 @@ import { PowerShellManager } from "./utils/powershell";
 import {
   getGameInstallPath,
   getGameInstallPathDiagnostics,
+  checkInstallPathEdits,
   clearGameInstallPath,
   resolveGameInstallPathConflict,
   setGameInstallPath,
@@ -654,6 +656,7 @@ ipcMain.on(
 );
 
 ipcMain.on("app:relaunch", () => {
+  if (gameRemoval.committing) return;
   app.relaunch();
   app.exit(0);
 });
@@ -762,8 +765,14 @@ ipcMain.handle("config:set", async (_event, key: string, value: unknown) => {
     return;
   }
 
-  if (key === "gameInstallPaths" && isLauncherBusy())
-    throw new Error("진행 중인 게임이나 작업이 끝난 뒤 설치 경로를 변경해 주세요.");
+  if (key === "gameInstallPaths") {
+    return withInstallPathChange(isLauncherBusy, async () => {
+      await checkInstallPathEdits(oldValue, value);
+      if (JSON.stringify(getConfig(key)) !== oldStr)
+        throw new Error("검사 중 설치 경로가 바뀌었습니다. 다시 확인해 주세요.");
+      setConfigWithEvent(key, value);
+    });
+  }
   if (key === "poe1QuietSoundEnabled") {
     if (typeof value !== "boolean" || getConfig("activeGame") !== "POE1")
       throw new Error("POE1을 선택한 뒤 무음 모드를 변경해 주세요.");
@@ -815,8 +824,16 @@ ipcMain.handle("config:set", async (_event, key: string, value: unknown) => {
 });
 
 ipcMain.handle("config:delete", (_event, key: string) => {
-  if (key === "gameInstallPaths" && isLauncherBusy())
-    throw new Error("진행 중인 게임이나 작업이 끝난 뒤 설치 경로를 지워 주세요.");
+  if (key === "gameInstallPaths") {
+    return withInstallPathChange(isLauncherBusy, async () => {
+      const previous = getConfig(key);
+      const snapshot = JSON.stringify(previous);
+      await checkInstallPathEdits(previous, null);
+      if (JSON.stringify(getConfig(key)) !== snapshot)
+        throw new Error("검사 중 설치 경로가 바뀌었습니다. 다시 확인해 주세요.");
+      deleteConfigWithEvent(key);
+    });
+  }
   // Use shared utility to Delete & Broadcast
   deleteConfigWithEvent(key);
 });
@@ -824,9 +841,10 @@ ipcMain.handle("config:delete", (_event, key: string) => {
 ipcMain.handle(
   "game-install-path:get-diagnostics",
   async (
-    _event,
+    event,
     serviceId: AppConfig["serviceChannel"],
     gameId: AppConfig["activeGame"],
+    recheck?: boolean,
   ) => {
     if (!isSupportedGameInstallContext(serviceId, gameId)) {
       throw new Error(
@@ -834,7 +852,10 @@ ipcMain.handle(
       );
     }
 
-    return getGameInstallPathDiagnostics(serviceId, gameId);
+    if (recheck === true && (!removalOwner(event) || isQuitting || isLauncherBusy())) {
+      throw new Error("진행 중인 게임이나 작업이 끝난 뒤 경로를 다시 확인해 주세요.");
+    }
+    return getGameInstallPathDiagnostics(serviceId, gameId, recheck === true);
   },
 );
 
@@ -864,6 +885,42 @@ ipcMain.handle(
     return runGameSetupInstaller(serviceId, gameId);
   },
 );
+
+const gameRemoval = new GameRemoval(() => isQuitting || portableUpdateBusy() || isLauncherBusy());
+let afterRemoval: "close" | "quit" | undefined;
+function removalOwner(event: Electron.IpcMainInvokeEvent) {
+  const { sender, senderFrame } = event;
+  if (!mainWindow || mainWindow.isDestroyed() || sender !== mainWindow.webContents ||
+      !senderFrame || senderFrame !== sender.mainFrame) return;
+  // loadLauncherPage can fall back to the bundled index when Vite fails.
+  // Only the exact launcher documents can issue destructive commands.
+  const entry = senderFrame.url.split(/[?#]/, 1)[0];
+  const bundled = pathToFileURL(path.join(process.env.DIST as string, "index.html")).href;
+  if (entry !== bundled &&
+      (!VITE_DEV_SERVER_URL || entry !== new URL(VITE_DEV_SERVER_URL).href.split(/[?#]/, 1)[0])) return;
+  return sender.id;
+}
+
+ipcMain.handle("game-install:preview-removal", (event, serviceId, gameId) => {
+  const owner = removalOwner(event);
+  if (!owner || !isSupportedGameInstallContext(serviceId, gameId))
+    return { ok: false, error: "삭제할 게임을 다시 선택해 주세요." };
+  return gameRemoval.preview(serviceId, gameId, owner);
+});
+
+ipcMain.handle("game-install:remove", (event, serviceId, gameId, token: unknown) => {
+  const owner = removalOwner(event);
+  if (!owner || !isSupportedGameInstallContext(serviceId, gameId))
+    return { ok: false, error: "삭제할 게임을 다시 선택해 주세요." };
+  return gameRemoval.remove(appContext, serviceId, gameId, owner, token).finally(() => {
+    // A second click can resolve while the first transaction is still active.
+    if (gameRemoval.committing || !afterRemoval) return;
+    const action = afterRemoval;
+    afterRemoval = undefined;
+    if (action === "quit") app.quit();
+    else if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
+  });
+});
 
 ipcMain.handle(
   "game-install-path:set",
@@ -1904,7 +1961,7 @@ async function tryGameHandoff() {
     const safe = () => gameUi.sleeping && !mainWindow && confirmedClient === pid &&
       !sendingReport && !validationModeActive && !logoutPending && !portableUpdateBusy() &&
       !isGraphicsChangePending() && !isGameSetupActive() &&
-      !PatchManager.forContext(context).active && !(getConfig() as AppConfig).patchReservations?.length &&
+      !PatchManager.forContext(context).active && !hasActiveReservations((getConfig() as AppConfig).patchReservations) &&
       BrowserWindow.getAllWindows().length === 0;
     if (!safe()) return;
     await Promise.all([session.defaultSession, session.fromPartition(PARTITIONS.KAKAO)]
@@ -1961,6 +2018,7 @@ const context: AppContext = {
     else if (confirmedClient && gameUi.sleeping) void tryGameHandoff();
   },
   isLauncherBusy,
+  isLauncherExiting: () => isQuitting || afterRemoval !== undefined,
   mainWindow: null,
   gameUi: isWineEnvironment() ? gameUi : undefined,
   gameWindow: null,
@@ -2388,6 +2446,11 @@ function buildMainWindow(restored: boolean) {
         return;
       }
     }
+    if (gameRemoval.committing) {
+      e.preventDefault();
+      afterRemoval ??= "close";
+      return;
+    }
     logger.log("[Main] Window closing (quitting).");
   });
 
@@ -2608,6 +2671,7 @@ async function createWindow() {
   const { processWatcher } = await initializeCoreServices(appContext);
   appContext.processWatcher = processWatcher;
   await checkAllGameStatuses();
+  getPatchReservationService()?.completeInitialChecks();
 
   if (win === mainWindow && !win.isDestroyed()) loadMainWindow(win, returnedFromGame);
 }
@@ -3047,6 +3111,7 @@ ipcMain.handle(
 
 // --- Patch Reservation IPC ---
 ipcMain.handle("patch:reserve", (_event, reservation) => {
+  if (gameRemoval.committing) throw new Error("게임 삭제가 끝난 뒤 패치를 예약해 주세요.");
   const service = getPatchReservationService();
   if (!service) throw new Error("패치 예약을 준비 중입니다. 잠시 후 다시 시도해 주세요.");
   service.addReservation(reservation);
@@ -3331,7 +3396,12 @@ async function cleanupServices() {
   }
 }
 
-app.on("before-quit", async () => {
+app.on("before-quit", async (event) => {
+  if (gameRemoval.committing) {
+    event.preventDefault();
+    afterRemoval = "quit";
+    return;
+  }
   isQuitting = true;
   await cleanupServices();
 });

@@ -10,9 +10,11 @@ import { app } from "electron";
 
 import { failed, scope } from "./failure-report";
 import { reconcileGameInstallStatus } from "./GameInstallStatusReconciler";
+import { RECOVERY_CHECK_FAILED, RECOVERY_MESSAGE } from "./removal-state";
 import { AppConfig } from "../../shared/types";
 import { ContextProvider } from "../context-provider";
 import { logger } from "../utils/logger";
+import { getGameInstallPathDiagnostics } from "../utils/registry";
 import { clearSteamDeckScanCache } from "../utils/steamdeck-scan";
 import { verifyWindowsBinary } from "../utils/windows-binary";
 
@@ -156,6 +158,22 @@ export const isGameSetupInstallerSupported = (
   gameId: ActiveGame,
 ): boolean => Boolean(SETUP_DOWNLOADS[serviceId]?.[gameId]);
 
+async function checkSetupPaths(serviceId: ServiceChannel, gameId: ActiveGame) {
+  const paths = await getGameInstallPathDiagnostics(serviceId, gameId).catch(() => null);
+  const unavailable = "설치 경로를 확인하지 못했습니다. 경로를 다시 확인해 주세요.";
+  if (!paths || paths.config.state === "context-unavailable" || paths.registry.state === "read-failed")
+    return { error: unavailable };
+  for (const source of [paths.config, paths.registry]) {
+    if (source.recoveryPending) return { error: RECOVERY_MESSAGE };
+    if (source.recoveryCheckFailed) return { error: RECOVERY_CHECK_FAILED };
+    if (source.verification === "unknown") return { error: unavailable };
+  }
+  return {
+    config: paths.config.path, registry: paths.registry.path,
+    configStatus: paths.config.verification, registryStatus: paths.registry.verification,
+  };
+}
+
 export const runGameSetupInstaller = async (
   serviceId: ServiceChannel,
   gameId: ActiveGame,
@@ -177,6 +195,13 @@ export const runGameSetupInstaller = async (
   }
 
   setupActive = true;
+  // A removal may have failed after the dialog was opened. Recheck inside
+  // the setup lock, including direct requests from the Kakao start handler.
+  const paths = await checkSetupPaths(serviceId, gameId);
+  if (paths.error) {
+    setupActive = false;
+    return { ok: false, error: paths.error };
+  }
   let step: SetupStep = "설치 임시 폴더";
   let targetDir: string | undefined;
   let download: Readable | undefined;
@@ -220,6 +245,15 @@ export const runGameSetupInstaller = async (
     }
 
     await verifyWindowsBinary(setupPath, size);
+    // The lock covers launcher actions, not independent installers or
+    // changes to the prefix during a long download.
+    const latest = await checkSetupPaths(serviceId, gameId);
+    if (latest.error || latest.config !== paths.config || latest.registry !== paths.registry ||
+        latest.configStatus !== paths.configStatus || latest.registryStatus !== paths.registryStatus) {
+      await fsp.rm(targetDir, { recursive: true, force: true }).catch(() => {});
+      setupActive = false;
+      return { ok: false, error: latest.error ?? "다운로드 중 설치 경로 또는 게임 파일이 바뀌었습니다. 경로를 다시 확인해 주세요." };
+    }
     logger.log(`[GameSetupInstaller] Launching ${gameId} setup`);
     step = "설치 파일 실행";
     const child = spawn(setupPath, { detached: true, stdio: "ignore" });

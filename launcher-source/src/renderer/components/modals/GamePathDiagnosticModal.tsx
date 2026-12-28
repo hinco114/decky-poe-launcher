@@ -8,8 +8,10 @@ import {
   type GameInstallPathConfigDiagnostic,
   type GameInstallPathDiagnostics,
   type GameInstallPathRegistryDiagnostic,
+  type GameRemovalPreview,
   type ServiceChannel,
 } from "../../../shared/types";
+import { needsPathRecheck } from "../../utils/game-path-protection";
 import { SERVICE_CHANNEL_ASSETS } from "../../utils/service-channel-assets";
 import { Toast } from "../ui/Toast";
 
@@ -28,6 +30,12 @@ interface GamePathDiagnosticModalProps {
   busy?: boolean;
   installing?: boolean;
   installError?: string;
+  checkingRemoval?: boolean;
+  removalPreview?: Extract<GameRemovalPreview, { ok: true }>;
+  removalMessage?: string;
+  onPreviewRemoval: () => void;
+  onCancelRemoval: () => void;
+  onConfirmRemoval: () => void;
   errorMessage?: string;
   highlightManual?: boolean;
   showRegistrySyncConfirm?: boolean;
@@ -74,6 +82,8 @@ const getStatusClass = (diagnostic: PathDiagnostic) => {
 };
 
 const getStatusText = (diagnostic: PathDiagnostic) => {
+  if (diagnostic.recoveryPending) return "복구 필요";
+  if (diagnostic.recoveryCheckFailed) return "복구 폴더 확인 불가";
   if (diagnostic.verification === "valid") return "확인됨";
   if (diagnostic.verification === "missing") return "실행 파일 없음";
   if (diagnostic.verification === "unknown") return "확인 불가";
@@ -350,7 +360,7 @@ const PathOptionCard: React.FC<{
             className={`game-path-action path-clear ${
               source === "registry" ? "danger" : "secondary"
             }`}
-            disabled={busy}
+            disabled={busy || diagnostic.recoveryPending || diagnostic.recoveryCheckFailed}
             onClick={() => onClearPath(source)}
           >
             <span className="material-symbols-outlined">delete</span>
@@ -362,6 +372,76 @@ const PathOptionCard: React.FC<{
   );
 };
 
+function formatRemovalSize(bytes: number) {
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let unit = 0;
+  while (bytes >= 1024 && unit < units.length - 1) {
+    bytes /= 1024;
+    unit++;
+  }
+  return `${bytes.toLocaleString("ko-KR", { maximumFractionDigits: 2 })} ${units[unit]}`;
+}
+
+function GameRemovalDialog({
+  serviceId, gameId, busy, preview, onCancelRemoval, onConfirmRemoval,
+}: Pick<GamePathDiagnosticModalProps,
+  "serviceId" | "gameId" | "busy" | "onCancelRemoval" | "onConfirmRemoval"
+> & { preview: Extract<GameRemovalPreview, { ok: true }> }) {
+  const [confirming, setConfirming] = React.useState(false);
+  const otherGame = gameId === "POE1" ? "POE2" : "POE1";
+  return (
+    <div className="game-path-modal-overlay" role="alertdialog" aria-modal="true"
+      aria-labelledby="game-removal-title" aria-describedby="game-removal-details">
+      <div className="game-path-modal game-removal-modal">
+        <div className="game-path-modal-body game-path-confirm-content" id="game-removal-details">
+          <h3 id="game-removal-title">
+            {serviceId} · {gameId} {confirming ? "게임 파일을 영구 삭제할까요?" : "삭제 대상 확인"}
+          </h3>
+          <p>아래 폴더에서 확인한 게임 파일만 삭제합니다. 삭제한 파일은 복구할 수 없습니다.</p>
+          <p>선택한 서비스의 {gameId} 설치 경로 등록(런처·레지스트리)과 패치 예약도 삭제합니다.</p>
+          {preview.sharedPayloadKept && (
+            <p className="game-removal-shared">
+              일반 클라이언트도 있어 공용 데이터(Content.ggpk)는 남겨 둡니다. 아래 용량에서 제외했습니다.
+            </p>
+          )}
+          <p>
+            다른 게임({otherGame}), 개인 설정, 공용 스타터, Proton 환경은 유지됩니다.
+            로그와 그래픽 추가 파일 등은 폴더에 남을 수 있습니다.
+          </p>
+          <div className="game-path-confirm-paths">
+            <div>
+              <span>설치 폴더</span>
+              <strong>{preview.path}</strong>
+            </div>
+          </div>
+          <div className="game-removal-size">
+            파일 {preview.fileCount.toLocaleString("ko-KR")}개 · {formatRemovalSize(preview.sizeBytes)}
+          </div>
+        </div>
+        {/* Reset focus to Cancel and move the destructive action away from Next. */}
+        <footer key={confirming ? "confirm" : "review"}
+          className={`game-path-modal-footer${confirming ? " is-final" : ""}`}>
+          <button type="button" className="game-path-action ghost"
+            autoFocus data-gamepad-cancel disabled={busy} onClick={onCancelRemoval}>
+            취소
+          </button>
+          {confirming ? (
+            <button type="button" className="game-path-action danger"
+              disabled={busy} onClick={onConfirmRemoval}>
+              {busy ? "삭제 중..." : `${gameId} 영구 삭제`}
+            </button>
+          ) : (
+            <button type="button" className="game-path-action primary"
+              onClick={() => setConfirming(true)}>
+              다음
+            </button>
+          )}
+        </footer>
+      </div>
+    </div>
+  );
+}
+
 const GamePathDiagnosticModal: React.FC<GamePathDiagnosticModalProps> = ({
   isOpen,
   mode,
@@ -371,6 +451,12 @@ const GamePathDiagnosticModal: React.FC<GamePathDiagnosticModalProps> = ({
   busy = false,
   installing = false,
   installError,
+  checkingRemoval,
+  removalPreview,
+  removalMessage,
+  onPreviewRemoval,
+  onCancelRemoval,
+  onConfirmRemoval,
   errorMessage,
   highlightManual = false,
   showRegistrySyncConfirm = false,
@@ -410,20 +496,38 @@ const GamePathDiagnosticModal: React.FC<GamePathDiagnosticModalProps> = ({
   }, [diagnostics, highlightManual, isOpen]);
 
   if (!isOpen) return null;
+  if (removalPreview) {
+    return (
+      <GameRemovalDialog
+        key={removalPreview.token}
+        serviceId={serviceId}
+        gameId={gameId}
+        busy={busy}
+        preview={removalPreview}
+        onCancelRemoval={onCancelRemoval}
+        onConfirmRemoval={onConfirmRemoval}
+      />
+    );
+  }
 
   const selected = diagnostics?.gameId === gameId && diagnostics.serviceId === serviceId;
+  const recoveryPending = selected && (diagnostics.config.recoveryPending || diagnostics.registry.recoveryPending);
+  const checkBlocked = selected && needsPathRecheck(diagnostics);
   const installed = selected && (
     diagnostics.config.verification === "valid" ||
     diagnostics.registry.verification === "valid"
   );
-  const subtitle =
-    mode === "conflict"
-      ? "설정 경로와 레지스트리 경로가 다릅니다."
-      : mode === "missing" && selected
-        ? installed
-          ? `${gameId} 설치 경로를 확인했습니다. 사용할 경로를 선택하세요.`
-          : `${gameId} 설치 경로를 찾지 못했습니다.`
-        : "서비스와 게임별 설치 경로를 확인합니다.";
+  const subtitle = recoveryPending
+    ? "삭제 복구 폴더를 확인한 뒤 경로를 다시 확인해 주세요."
+    : checkBlocked
+      ? "설치 경로를 확인하지 못했습니다. 저장 장치와 접근 권한을 확인해 주세요."
+      : mode === "conflict"
+        ? "설정 경로와 레지스트리 경로가 다릅니다."
+        : mode === "missing" && selected
+          ? installed
+            ? `${gameId} 설치 경로를 확인했습니다. 사용할 경로를 선택하세요.`
+            : `${gameId} 설치 경로를 찾지 못했습니다.`
+          : "서비스와 게임별 설치 경로를 확인합니다.";
 
   return (
     <div className="game-path-modal-overlay" onClick={busy ? undefined : onClose}>
@@ -514,14 +618,23 @@ const GamePathDiagnosticModal: React.FC<GamePathDiagnosticModalProps> = ({
           )}
         </div>
 
-        {(installError || errorMessage) && (
-          <div className="game-path-error-banner" role="alert">
-            <span className="material-symbols-outlined" aria-hidden="true">error</span>
-            <span>{installError ? `${gameId} · ${installError}` : errorMessage}</span>
+        {(installError || errorMessage || removalMessage) && (
+          <div className="game-path-error-banner" role={installError || errorMessage ? "alert" : "status"}>
+            <span className="material-symbols-outlined" aria-hidden="true">
+              {installError || errorMessage ? "error" : "check_circle"}
+            </span>
+            <span>{installError ? `${gameId} · ${installError}` : [removalMessage, errorMessage].filter(Boolean).join(" ")}</span>
           </div>
         )}
 
         <footer className="game-path-modal-footer">
+          {mode === "diagnostic" && (
+            <button type="button" className="game-path-action game-remove-action"
+              disabled={busy || checkBlocked || !installed} onClick={onPreviewRemoval}>
+              <span className="material-symbols-outlined" aria-hidden="true">delete</span>
+              {checkingRemoval ? "삭제 대상 확인 중..." : `${gameId} 게임 삭제`}
+            </button>
+          )}
           <button
             type="button"
             className="game-path-action ghost"
@@ -531,7 +644,11 @@ const GamePathDiagnosticModal: React.FC<GamePathDiagnosticModalProps> = ({
           >
             닫기
           </button>
-          {onInstall && (
+          {checkBlocked ? (
+            <button type="button" className="game-path-action secondary retry" disabled={busy} onClick={onRetry}>
+              경로 다시 확인
+            </button>
+          ) : onInstall && (
             <button
               ref={installButtonRef}
               type="button"
@@ -605,7 +722,7 @@ const GamePathDiagnosticModal: React.FC<GamePathDiagnosticModalProps> = ({
                   <button
                     type="button"
                     className="game-path-action danger"
-                    disabled={busy}
+                    disabled={busy || diagnostics.registry.recoveryPending || diagnostics.registry.recoveryCheckFailed}
                     onClick={onSyncRegistry}
                   >
                     <span className="material-symbols-outlined">warning</span>
@@ -656,7 +773,7 @@ const GamePathDiagnosticModal: React.FC<GamePathDiagnosticModalProps> = ({
                 <button
                   type="button"
                   className="game-path-action danger"
-                  disabled={busy}
+                  disabled={busy || diagnostics.registry.recoveryPending || diagnostics.registry.recoveryCheckFailed}
                   onClick={onConfirmClearRegistry}
                 >
                   <span className="material-symbols-outlined">delete</span>

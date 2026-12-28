@@ -16,6 +16,8 @@ import type { ActiveGame } from "../../shared/types";
 
 const DIRECTORY = "POE-FSR-Lite";
 const MANIFEST = ".poe-fsr-lite.json";
+const DISPLAY_RESET = ".poe-fsr-lite-display-reset";
+const RESET_CONTENT = "POE-FSR-Lite: restore DISPLAY from the next installation\n";
 const ROOT_FILES = ["dxgi.dll", "OptiScaler.ini"] as const;
 const LIBRARIES = {
   FfxDx12Path: "amd_fidelityfx_dx12.dll",
@@ -250,6 +252,27 @@ interface Installation {
   files?: Record<string, string>;
 }
 
+function parseInstallation(raw: string): Installation {
+  const state: Installation = JSON.parse(raw);
+  const originals = state?.originalFiles;
+  if (
+    !originals ||
+    // Checksummed installations always record the proxy they own,
+    // including while a replacement is pending. Legacy backups may not.
+    (state.originalHashes !== undefined &&
+      !/^[a-f0-9]{64}$/.test(state.owned?.["dxgi.dll"] ?? "")) ||
+    [state.upscale, state.reflex, state.renderer ?? null].some(
+      (value) =>
+        value !== null &&
+        (typeof value !== "string" || /[\r\n\0]/.test(value)),
+    ) ||
+    ROOT_FILES.some(
+      (name) => originals[name] !== null && typeof originals[name] !== "string",
+    )
+  ) throw new Error("FSR 복원 정보를 확인해 주세요.");
+  return state;
+}
+
 function verifiedBackups(
   { originalFiles, originalHashes }: Installation,
   names: readonly (typeof ROOT_FILES)[number][] = ROOT_FILES,
@@ -315,6 +338,22 @@ function enableGameSettings(settings: string): string {
   return directX12Settings(settings);
 }
 
+function restoreGameSettings(settings: string, state: Installation, keepRenderer: boolean) {
+  const lines = settings.split(/\r?\n/);
+  function matches(key: string, expected: string) {
+    const { found } = findIniKey(lines, "DISPLAY", key);
+    return found >= 0 && iniValue(lines[found]).toLowerCase() === expected.toLowerCase();
+  }
+  // Only undo values still owned by FSR. Keep subsequent player edits.
+  if (matches("upscale", "DLSS"))
+    settings = updateIni(settings, "DISPLAY", "upscale", state.upscale);
+  if (matches("reflex_mode", "Off"))
+    settings = updateIni(settings, "DISPLAY", "reflex_mode", state.reflex);
+  if (!keepRenderer && state.renderer !== undefined && matches("renderer_type", DX12))
+    settings = updateIni(settings, "DISPLAY", "renderer_type", state.renderer);
+  return settings;
+}
+
 function gameIniPath(game: ActiveGame) {
   const root = path.join(app.getPath("documents"), "My Games");
   return game === "POE1"
@@ -366,11 +405,127 @@ async function readGameSettings(file: string) {
 // to save a newer INI. Only re-read when we are about to replace the file.
 async function replaceGameSettings(
   transaction: FsrFiles, file: string, original: string | null, updated: string,
+  validate?: () => Promise<void>,
 ) {
   if (original === updated) return;
   await transaction.replace(file, updated, false, {
     before: original,
-    read: () => readGameSettings(file),
+    read: async () => {
+      if (validate) await validate();
+      return readGameSettings(file);
+    },
+  });
+}
+
+// Confirm the exact manifest shown at preview, without holding its embedded
+// DLL backups in memory while the user decides whether to remove the game.
+export async function previewFsrDisplayRestore(game: string): Promise<string | null> {
+  const file = path.join(game, MANIFEST);
+  if (!isWineEnvironment() || !await exists(file)) return null;
+  const stat = await fs.lstat(file);
+  if (!stat.isFile() || stat.nlink !== 1) throw new Error("FSR 복원 정보를 확인해 주세요.");
+  return fileHash(file);
+}
+
+// Keep the original DLL and INI backup intact. Only the game DISPLAY baseline
+// expires on removal. Reject unrelated files even if the name happens to match.
+async function displayReset(file: string) {
+  const stat = await fs.lstat(file).catch(error => {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  });
+  if (!stat) return null;
+  if (!stat.isFile() || stat.nlink !== 1 || stat.size !== RESET_CONTENT.length ||
+      await fs.readFile(file, "utf8") !== RESET_CONTENT)
+    throw new Error("FSR 화면 설정 복원 정보를 확인해 주세요.");
+  return RESET_CONTENT;
+}
+
+// The game INI is shared across install folders. A reinstall elsewhere cannot
+// consult the previous folder's manifest. Capture only the pending DISPLAY edit
+// and apply it after successful removal, leaving the DLLs and backups in place.
+export async function prepareFsrDisplayRestore(
+  game: string, mako: boolean, expected?: string | null, restoreDisplay = true,
+) {
+  const manifest = path.join(game, MANIFEST);
+  const changed = "FSR 설치 또는 그래픽 설정 파일이 변경되었습니다.";
+  if (!isWineEnvironment() || !await exists(manifest)) {
+    if (expected) throw new Error(changed);
+    return;
+  }
+  const reset = path.join(game, DISPLAY_RESET);
+  if (await displayReset(reset)) {
+    if (expected !== undefined && await previewFsrDisplayRestore(game) !== expected)
+      throw new Error(changed);
+    return;
+  }
+  const ini = restoreDisplay ? gameIniPath("POE2") : "";
+  const hasIni = restoreDisplay && await exists(ini);
+  // A confirmed removal still retires the old baseline if the user cleared
+  // Documents. Without a preview or an INI there is nothing to restore.
+  if (!hasIni && expected === undefined) return;
+  const proxy = path.join(game, "dxgi.dll");
+  async function snapshot(dirs: string[], files: string[]) {
+    const ids: string[] = [];
+    for (const dir of dirs) {
+      const stat = await fs.lstat(dir, { bigint: true });
+      if (!stat.isDirectory() || !stat.ino) throw new Error(changed);
+      ids.push([stat.dev, stat.ino].join(":"));
+    }
+    for (const file of files) {
+      const stat = await fs.lstat(file, { bigint: true });
+      if (!stat.isFile() || !stat.ino || stat.nlink !== 1n) throw new Error(changed);
+      ids.push([stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":"));
+    }
+    return ids.join("/");
+  }
+  const installation = () => snapshot([game], [manifest, proxy]);
+  const display = () => snapshot([path.dirname(path.dirname(ini)), path.dirname(ini)], [ini]);
+  const beforeInstall = await installation();
+  const beforeDisplay = hasIni ? await display() : null;
+  const raw = await fs.readFile(manifest, "utf8");
+  if (expected !== undefined && createHash("sha256").update(raw).digest("hex") !== expected)
+    throw new Error(changed);
+  const state = parseInstallation(raw);
+  if (state.phase !== "enabled" || !state.owned ||
+      await fileHash(proxy) !== state.owned["dxgi.dll"]) throw new Error(changed);
+  verifiedBackups(state);
+  const original = hasIni ? await readGameSettings(ini) : null;
+  if (hasIni && original === null) throw new Error(changed);
+  const restored = original === null ? null : restoreGameSettings(original, state, mako);
+  async function validateInstall() {
+    if (await installation() !== beforeInstall) throw new Error(changed);
+  }
+  async function validateDisplay() {
+    await validateInstall();
+    if (ini !== gameIniPath("POE2") || await display() !== beforeDisplay)
+      throw new Error(changed);
+  }
+  return () => withGraphicsSettingChange(async () => {
+    await assertPoeStopped();
+    await validateInstall();
+    // The client was removed even if Documents changed independently. Commit
+    // the marker on the verified installation before attempting any INI edit.
+    const transaction = new FsrFiles();
+    try {
+      await transaction.replace(reset, RESET_CONTENT, false, {
+        before: null,
+        read: async () => {
+          await validateInstall();
+          return displayReset(reset);
+        },
+      });
+      await validateInstall();
+      await transaction.commit();
+    } catch (error) {
+      await transaction.rollback(error);
+      throw error;
+    }
+    if (restored === null) return;
+    await validateDisplay();
+    const settings = new FsrFiles();
+    await replaceGameSettings(settings, ini, original, restored, validateDisplay);
+    await settings.commit();
   });
 }
 
@@ -448,30 +603,29 @@ export async function applyFsrLite(
     const previousManifest = hasManifest
       ? await fs.readFile(manifest, "utf8")
       : null;
-    let state: Installation | undefined =
-      previousManifest !== null ? JSON.parse(previousManifest) : undefined;
-    const originals = state?.originalFiles;
-    if (
-      previousManifest !== null &&
-      (!state ||
-        !originals ||
-        // Checksummed installations always record the proxy they own,
-        // including while a replacement is pending. Legacy backups may not.
-        (state.originalHashes !== undefined &&
-          !/^[a-f0-9]{64}$/.test(state.owned?.["dxgi.dll"] ?? "")) ||
-        [state.upscale, state.reflex, state.renderer ?? null].some(
-          (value) =>
-            value !== null &&
-            (typeof value !== "string" || /[\r\n\0]/.test(value)),
-        ) ||
-        ROOT_FILES.some(
-          (name) =>
-            originals[name] !== null && typeof originals[name] !== "string",
-        ))
-    ) {
-      throw new Error("FSR 복원 정보를 확인해 주세요.");
-    }
+    let state = previousManifest !== null ? parseInstallation(previousManifest) : undefined;
     if (!enabled && !state) return;
+    // On same-directory reinstall both the stat-only and repair paths may
+    // reuse the old manifest. Rebase all three settings once, even when the
+    // player's current choice coincides with a previously forced FSR value.
+    const reset = path.join(game, DISPLAY_RESET);
+    const detached = await displayReset(reset);
+    if (detached && state) {
+      state.upscale = displayValue("upscale");
+      state.reflex = displayValue("reflex_mode");
+      state.renderer = renderer;
+    }
+    async function publishDisplay(updated: string) {
+      // Consume the marker only after the new baseline is on disk, and
+      // before writing forced values which a retry must not recapture.
+      if (detached) {
+        if (await displayReset(reset) !== detached || await readGameSettings(gameIni) !== previousSettings)
+          throw new Error("FSR 화면 설정이 변경되었습니다. 다시 시도해 주세요.");
+        await transaction.replace(reset, null);
+      }
+      if (enabled || mako || previousSettings !== null)
+        await replaceGameSettings(transaction, gameIni, previousSettings, updated);
+    }
     const source = app.isPackaged
       ? path.join(process.resourcesPath, "assets", "fsr-lite")
       : path.join(process.cwd(), "src/main/assets/fsr-lite");
@@ -544,8 +698,7 @@ export async function applyFsrLite(
         }
         if (JSON.stringify(state) !== previousManifest)
           await transaction.replace(manifest, JSON.stringify(state));
-        const updated = enableGameSettings(settings);
-        await replaceGameSettings(transaction, gameIni, previousSettings, updated);
+        await publishDisplay(enableGameSettings(settings));
         await commit();
         return;
       }
@@ -672,25 +825,10 @@ export async function applyFsrLite(
       for (const { name, restored } of backups) {
         await transaction.replace(path.join(game, name), restored);
       }
-      // Do not override edits the player made after enabling FSR.
-      if (displayValue("upscale")?.toUpperCase() === "DLSS")
-        settings = updateIni(settings, "DISPLAY", "upscale", state.upscale);
-      if (displayValue("reflex_mode")?.toLowerCase() === "off")
-        settings = updateIni(settings, "DISPLAY", "reflex_mode", state.reflex);
+      settings = restoreGameSettings(settings, state, mako);
       if (mako) settings = directX12Settings(settings);
-      else if (
-        state.renderer !== undefined &&
-        renderer?.toLowerCase() === DX12.toLowerCase()
-      )
-        settings = updateIni(
-          settings,
-          "DISPLAY",
-          "renderer_type",
-          state.renderer,
-        );
     }
-    if (enabled || mako || previousSettings !== null)
-      await replaceGameSettings(transaction, gameIni, previousSettings, settings);
+    await publishDisplay(settings);
     if (!enabled) await transaction.replace(manifest, null);
     await commit();
   } catch (error) {

@@ -779,7 +779,7 @@ export const SETTINGS_CONFIG: SettingsCategory[] = [
             buttonText: "열기",
             variant: "primary",
             description:
-              "서비스와 게임별 설치 경로를 확인하거나 직접 지정합니다.",
+              "서비스와 게임별로 설치 경로를 확인하거나 변경하고, 선택한 게임을 삭제할 수 있습니다.",
             icon: "folder_open",
             onClickListener: () => {
               window.dispatchEvent(

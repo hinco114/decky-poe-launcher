@@ -38,6 +38,7 @@ import {
   AppEvent,
   EventHandler,
   EventType,
+  GameStatusChangeEvent,
   IService,
   LogSessionStartEvent,
   LogPatchCheckCompleteEvent,
@@ -48,6 +49,8 @@ import {
   PatchUiTitleTickEvent,
   UIEvent,
 } from "../events/types";
+import { checkRemovalProcesses } from "../game/removal-reservations";
+import { getGameStatus, getGameStatusKey } from "../state/GameStatusStore";
 import {
   setConfigWithEvent,
   setPatchLaunchConfig,
@@ -100,6 +103,12 @@ export class PatchReservationService implements IService {
   // Queue for sequential execution
   private reservationQueue: PatchReservation[] = [];
   private isProcessing = false;
+  private launchCheck?: symbol;
+  private waitingForStop?: string;
+  private removalPauses = 0;
+  // At most one entry per title and channel. Also protects the live queue if
+  // the store rejects the write that would carry the hold across a restart.
+  private deferredTargets = new Map<string, symbol>();
 
   // State-specific timeouts
   private stateTimeout: NodeJS.Timeout | null = null;
@@ -108,14 +117,32 @@ export class PatchReservationService implements IService {
   // Dynamic listener IDs for cleanup
   private dynamicListenerIds: Map<EventType, string> = new Map();
 
-  constructor(private context: AppContext) {}
+  constructor(private context: AppContext, private awaitingInitialChecks = false) {}
 
   public async init(): Promise<void> {
     this.initEventListeners();
     this.refreshSchedules();
   }
 
+  public completeInitialChecks() {
+    this.awaitingInitialChecks = false;
+    return this.processQueue();
+  }
+
   private initEventListeners() {
+    // Kakao ignores launch clicks during its short shutdown handoff. Wake
+    // the queue from the existing status event, without a timer or a poll.
+    eventBus.register({
+      id: "PatchReservationStopHandler",
+      targetEvent: EventType.GAME_STATUS_CHANGE,
+      condition: () => !!this.waitingForStop,
+      handle: async ({ payload }: GameStatusChangeEvent) => {
+        if (payload.status !== "stopping" &&
+            this.waitingForStop === getGameStatusKey(payload.gameId, payload.serviceId))
+          await this.processQueue();
+      },
+    });
+
     // [Persistent] Listen for config changes to refresh scheduled timers
     eventBus.register({
       id: "PatchReservationRefreshHandler",
@@ -452,7 +479,16 @@ export class PatchReservationService implements IService {
     const reservations = config.patchReservations || [];
     const now = new Date();
 
+    for (const key of this.deferredTargets.keys())
+      if (!reservations.some(r => getGameStatusKey(r.gameId, r.serviceId) === key))
+        this.deferredTargets.delete(key);
+    for (const res of reservations) {
+      const key = getGameStatusKey(res.gameId, res.serviceId);
+      if (res.deferredForRemoval && !this.deferredTargets.has(key))
+        this.deferredTargets.set(key, Symbol());
+    }
     reservations.forEach((res) => {
+      if (this.deferredTargets.has(getGameStatusKey(res.gameId, res.serviceId))) return;
       if (!isReservationTime(res.targetTime)) return;
       const delay = Math.max(
         0,
@@ -485,18 +521,137 @@ export class PatchReservationService implements IService {
     this.processQueue();
   }
 
-  private async processQueue() {
-    if (this.isProcessing || this.reservationQueue.length === 0) return;
+  public pauseForRemoval() {
+    this.removalPauses++;
+    // A scan started before removal says nothing about files after rollback.
+    if (this.launchCheck) {
+      this.launchCheck = undefined;
+      this.isProcessing = false;
+    }
+    return () => {
+      this.removalPauses--;
+      return this.processQueue();
+    };
+  }
+
+  public cancelRemovedGame(
+    service: AppConfig["serviceChannel"],
+    game: AppConfig["activeGame"],
+  ) {
+    const key = getGameStatusKey(game, service);
+    this.deferredTargets.delete(key);
+    if (this.waitingForStop === key) this.waitingForStop = undefined;
+    this.reservationQueue = this.reservationQueue.filter(
+      item => item.gameId !== game || item.serviceId !== service,
+    );
+    // A client can have exited while the scheduler still awaits a new PID.
+    // The matching queue head was already removed, so do not shift it again.
+    if (this.isCurrentTask(game, service)) this.resetExecution();
+  }
+
+  public deferRemovedGame(service: AppConfig["serviceChannel"], game: AppConfig["activeGame"]) {
+    // Retire transient retry tokens, but keep the user's scheduled entries.
+    this.cancelRemovedGame(service, game);
+    const key = getGameStatusKey(game, service);
+    this.deferredTargets.set(key, Symbol());
+    try {
+      const reservations = (this.context.getConfig() as AppConfig).patchReservations ?? [];
+      if (!reservations.some(r => r.gameId === game && r.serviceId === service)) {
+        this.deferredTargets.delete(key);
+        return true;
+      }
+      const deferred = reservations.map(item => {
+        if (item.gameId !== game || item.serviceId !== service) return item;
+        clearTimeout(this.scheduledTimers.get(item.id));
+        this.scheduledTimers.delete(item.id);
+        return { ...item, deferredForRemoval: true as const };
+      });
+      setConfigWithEvent("patchReservations", deferred);
+      return true;
+    } catch {
+      this.notifyFailure({
+        gameId: game, serviceId: service,
+        reason: "패치 예약 보류를 저장하지 못했습니다. 재시작 전에 예약을 취소해 주세요.",
+      });
+      return false;
+    }
+  }
+
+  // Reuse a completed installation check (including startup). Never poll or
+  // infer recovery from an ordinary idle event while the game is stopping.
+  public async resumeAfterInstallCheck(
+    service: AppConfig["serviceChannel"], game: AppConfig["activeGame"], current: () => boolean,
+  ) {
+    const key = getGameStatusKey(game, service);
+    const token = this.deferredTargets.get(key);
+    if (!token) return;
+    const safe = () => current() && token === this.deferredTargets.get(key) &&
+      !this.removalPauses && !this.context.isLauncherExiting?.() && !this.context.isLauncherBusy?.() &&
+      getGameStatus(game, service).status === "idle";
+    try {
+      if (!safe() || await checkRemovalProcesses() !== "idle" || !safe()) return;
+      const reservations = (this.context.getConfig() as AppConfig).patchReservations ?? [];
+      let changed = false;
+      const resumed = reservations.map(item => {
+        if (item.gameId !== game || item.serviceId !== service || !item.deferredForRemoval) return item;
+        const restored = { ...item };
+        delete restored.deferredForRemoval;
+        changed = true;
+        return restored;
+      });
+      this.deferredTargets.delete(key);
+      if (changed) setConfigWithEvent("patchReservations", resumed);
+      else this.refreshSchedules(); // The initial deferral could not be persisted.
+    } catch {
+      this.deferredTargets.set(key, token);
+      logger.warn("[PatchReservation] Unable to resume a deferred patch.");
+    }
+  }
+
+  private async processQueue(): Promise<void> {
+    if (this.awaitingInitialChecks || this.removalPauses || this.isProcessing || this.reservationQueue.length === 0 ||
+        this.context.isLauncherExiting?.())
+      return;
     this.isProcessing = true;
     const nextItem = this.reservationQueue[0];
 
     const { gameId, serviceId } = nextItem;
+    const key = getGameStatusKey(gameId, serviceId);
+    this.waitingForStop = undefined;
+    if (this.deferredTargets.has(key)) {
+      this.handleIdleEntry();
+      return;
+    }
     let busy: boolean;
     try {
       busy = !!this.context.isLauncherBusy?.();
+      let writer = false;
+      const before = getGameStatus(gameId, serviceId).status;
+      if (!busy && before !== "install_check_blocked" && before !== "uninstalled" && before !== "stopping") {
+        // Only at dispatch. An external installer is not covered by our setup
+        // lock, and a freshly added reservation may never have held that lock.
+        const check = this.launchCheck = Symbol();
+        writer = await checkRemovalProcesses(gameId) !== "idle";
+        if (check !== this.launchCheck) return;
+        this.launchCheck = undefined;
+        if (this.reservationQueue[0] !== nextItem || this.context.isLauncherExiting?.()) {
+          this.isProcessing = false;
+          void this.processQueue();
+          return;
+        }
+        if (this.deferredTargets.has(key)) {
+          this.handleIdleEntry();
+          return;
+        }
+        busy = !!this.context.isLauncherBusy?.();
+      }
+      // Read the reservation and installation state only after the async
+      // check, so cancellation or a changed target cannot consume a new job.
       const config = this.context.getConfig() as AppConfig;
       const reservations = config.patchReservations ?? [];
-      const remaining = reservations.filter((item) => item.id !== nextItem.id);
+      const remaining = nextItem.retryCount
+        ? reservations
+        : reservations.filter((item) => item.id !== nextItem.id);
       // A queued item may have been cancelled while another patch was running.
       // Rotation retries are transient and have no entry on disk.
       if (!nextItem.retryCount) {
@@ -514,6 +669,32 @@ export class PatchReservationService implements IService {
           if (current) this.refreshSchedules();
           return;
         }
+      }
+      // Reconciliation can mark the game uninstalled during a PID rotation
+      // or after the store failed to persist a removal. Never switch to it.
+      const status = getGameStatus(gameId, serviceId).status;
+      if (status === "stopping") {
+        this.waitingForStop = key;
+        this.isProcessing = false;
+        return;
+      }
+      if (status === "install_check_blocked" || writer) {
+        // A fresh reservation, or a hold lifted before another path change,
+        // can become due while the target's installation is still uncertain.
+        const stored = this.deferRemovedGame(serviceId, gameId);
+        if (stored && writer && !nextItem.retryCount)
+          this.showNotification({
+            title: "예약 패치 보류",
+            body: `[${serviceId}] ${gameId} 설치 작업이 끝났는지 확인할 수 없습니다. 작업이 끝나면 설치 경로를 다시 확인해 주세요.`,
+          });
+        this.isProcessing = false; // The matching queue head is already gone.
+        return this.processQueue();
+      }
+      if (status === "uninstalled") {
+        if (remaining.length !== reservations.length)
+          setConfigWithEvent("patchReservations", remaining);
+        this.handleIdleEntry();
+        return;
       }
       if (busy) {
         if (remaining.length !== reservations.length)
@@ -669,13 +850,16 @@ export class PatchReservationService implements IService {
       !ACTIVE_GAMES.includes(reservation.gameId) ||
       !SERVICE_CHANNELS.includes(reservation.serviceId) ||
       reservation.retryCount !== undefined ||
+      reservation.deferredForRemoval !== undefined ||
       !isReservationTime(reservation.targetTime) ||
       Date.parse(reservation.targetTime) <= Date.now()
     )
       throw new Error("게임과 예약 시간을 다시 확인해 주세요.");
     if (config.patchReservations?.some((item) => item.id === reservation.id))
       throw new Error("이미 등록된 패치 예약입니다.");
-    const updated = [...(config.patchReservations || []), reservation];
+    const deferred = this.deferredTargets.has(getGameStatusKey(reservation.gameId, reservation.serviceId));
+    const updated = [...(config.patchReservations || []),
+      deferred ? { ...reservation, deferredForRemoval: true } : reservation];
     setConfigWithEvent("patchReservations", updated);
   }
 
@@ -683,25 +867,33 @@ export class PatchReservationService implements IService {
     this.removeReservation(id);
   }
 
+  private resetExecution() {
+    this.launchCheck = undefined;
+    if (this.currentContext) {
+      const { gameId, serviceId } = this.currentContext.reservation;
+      clearAutoPatchExpectation(gameId, serviceId);
+    }
+    if (this.stateTimeout) clearTimeout(this.stateTimeout);
+    if (this.abnormalExitTimeout) clearTimeout(this.abnormalExitTimeout);
+    this.stateTimeout = this.abnormalExitTimeout = null;
+    this.cleanupExecutionListeners();
+    this.isProcessing = false;
+    this.currentContext = null;
+    this.status = PatchTaskStatus.IDLE;
+  }
+
   public async stop(): Promise<void> {
+    eventBus.off(EventType.GAME_STATUS_CHANGE, "PatchReservationStopHandler");
+    this.waitingForStop = undefined;
     eventBus.off(EventType.CONFIG_CHANGE, "PatchReservationRefreshHandler");
     eventBus.off(
       EventType.PATCH_RETRY_REQUESTED,
       "PatchReservationRetryHandler",
     );
-    if (this.currentContext) {
-      const { gameId, serviceId } = this.currentContext.reservation;
-      clearAutoPatchExpectation(gameId, serviceId);
-    }
     for (const timer of this.scheduledTimers.values()) clearTimeout(timer);
     this.scheduledTimers.clear();
-    if (this.stateTimeout) clearTimeout(this.stateTimeout);
-    if (this.abnormalExitTimeout) clearTimeout(this.abnormalExitTimeout);
-    this.stateTimeout = this.abnormalExitTimeout = null;
-    this.cleanupExecutionListeners();
     this.reservationQueue = [];
-    this.isProcessing = false;
-    this.currentContext = null;
-    this.status = PatchTaskStatus.IDLE;
+    this.deferredTargets.clear();
+    this.resetExecution();
   }
 }

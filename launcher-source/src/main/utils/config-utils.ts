@@ -1,7 +1,7 @@
 import { AppConfig } from "../../shared/types";
 import { ContextProvider } from "../context-provider";
 import { eventBus } from "../events/EventBus";
-import { EventType } from "../events/types";
+import { type ConfigChangeEvent, EventType } from "../events/types";
 /* eslint-disable no-restricted-imports */
 import store, {
   setConfig as storeSetConfig,
@@ -35,7 +35,9 @@ export function setPatchLaunchConfig(
 /**
  * Sets a configuration value and broadcasts the change event via EventBus.
  */
-export function setConfigWithEvent(key: string, value: unknown) {
+export function setConfigWithEvent(
+  key: string, value: unknown, removal?: ConfigChangeEvent["payload"]["removal"],
+) {
   const context = ContextProvider.get();
   let oldValue: unknown = undefined;
 
@@ -53,6 +55,7 @@ export function setConfigWithEvent(key: string, value: unknown) {
       key,
       oldValue,
       newValue: value,
+      ...(removal && { removal }),
     });
   }
 }

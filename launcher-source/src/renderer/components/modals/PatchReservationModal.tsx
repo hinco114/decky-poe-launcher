@@ -812,6 +812,7 @@ export const PatchReservationModal: React.FC<PatchReservationModalProps> = ({
                             {res.serviceId}
                           </span>
                           <span className="game-name">{res.gameId}</span>
+                          {res.deferredForRemoval && <span>설치 확인 전까지 보류</span>}
                         </div>
                         <div className="res-time">
                           {new Date(res.targetTime).toLocaleString("ko-KR", {
@@ -823,6 +824,11 @@ export const PatchReservationModal: React.FC<PatchReservationModalProps> = ({
                             hour12: false,
                           })}
                         </div>
+                        {res.deferredForRemoval && (
+                          <div className="res-time">
+                            설치·복구 후 런처를 다시 열면 확인 후 예약이 재개됩니다.
+                          </div>
+                        )}
                       </div>
                       <button
                         className="btn-delete"

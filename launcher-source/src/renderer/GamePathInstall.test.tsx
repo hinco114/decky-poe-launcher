@@ -177,6 +177,37 @@ it("keeps setup locked through repeated clicks and outside taps during download"
   expect(install()).toBeNull();
 });
 
+it("discards a pending install preflight after the launcher view unmounts", async () => {
+  let finish!: () => void;
+  diagnose.mockImplementationOnce(() => new Promise((resolve) => {
+    finish = () => resolve(missing("Kakao Games", "POE1"));
+  }));
+  await click(install());
+  expect(install().disabled).toBe(true);
+  await act(async () => root.render(null));
+  await act(async () => finish());
+  expect(setup).not.toHaveBeenCalled();
+});
+
+it("does not resync a released game view on a slow recovery recheck", async () => {
+  const paused = missing("Kakao Games", "POE2");
+  Object.assign(paused.config, {
+    path: "C:\\POE2", state: "found", verification: "unknown", recoveryPending: true,
+  });
+  diagnose.mockResolvedValueOnce(paused);
+  await select("POE2");
+  let finish!: () => void;
+  diagnose.mockImplementationOnce(() => new Promise((resolve) => {
+    finish = () => resolve(missing("Kakao Games", "POE2"));
+  }));
+  const status = vi.spyOn(window.electronAPI, "getGameStatus");
+  await click(button(".game-path-action.retry"));
+  await act(async () => root.render(null));
+  await act(async () => finish());
+  expect(status).not.toHaveBeenCalled();
+  expect(setup).not.toHaveBeenCalled();
+});
+
 it("shows a busy installer response instead of launching a second download", async () => {
   const open = vi.fn();
   vi.stubGlobal("open", open);
@@ -368,6 +399,101 @@ it("discards a POE1 conflict arriving while POE2 selection is being saved", asyn
   expect(button(".game-path-game-label").textContent).toBe("POE2");
 });
 
+it.each(["config", "registry"] as const)("offers recovery and selection instead of installation (%s)", async source => {
+  const paths = missing("Kakao Games", "POE2");
+  Object.assign(paths[source], {
+    path: "C:\\POE2", state: "found", verification: "unknown", recoveryPending: true,
+    error: "삭제 복구 폴더(.poe-remove-recovery)를 확인해 주세요.",
+  });
+  diagnose.mockResolvedValueOnce(paths);
+  await select("POE2");
+  expect(install()).toBeNull();
+  expect(button(".game-path-modal").textContent).toContain(".poe-remove-recovery");
+  expect(button(".game-path-manual-row button").disabled).toBe(false);
+  expect(setup).not.toHaveBeenCalled();
+  await click(button(".game-path-action.retry"));
+  expect(install().disabled).toBe(false);
+  await click(install());
+  expect(setup).toHaveBeenCalledExactlyOnceWith("Kakao Games", "POE2");
+});
+
+it("rejects installation when recovery appeared after opening the dialog", async () => {
+  const paths = missing("Kakao Games", "POE1");
+  Object.assign(paths.config, {
+    path: "C:\\POE1", state: "found", verification: "unknown", recoveryPending: true,
+  });
+  diagnose.mockResolvedValueOnce(paths);
+  await click(install());
+  expect(install()).toBeNull();
+  expect(button(".game-path-modal").textContent).toContain("복구 필요");
+  expect(setup).not.toHaveBeenCalled();
+  await select("POE2");
+  expect(install().disabled).toBe(false);
+});
+
+it.each(["config", "registry"] as const)(
+  "retains a protected %s path when recovery is pending or unreadable", async (source) => {
+    const paths = missing("Kakao Games", "POE2");
+    const clear = vi.fn();
+    window.electronAPI.clearGameInstallPath = clear;
+    Object.assign(paths[source], {
+      state: "found", path: "C:\\POE2", verification: "unknown", recoveryPending: true,
+    });
+    diagnose.mockResolvedValueOnce(paths);
+    await select("POE2");
+    expect(install()).toBeNull();
+    const forget = button(".game-path-option .path-clear");
+    expect(forget.disabled).toBe(true);
+    await click(forget);
+    const denied = structuredClone(paths);
+    delete denied[source].recoveryPending;
+    denied[source].recoveryCheckFailed = true;
+    diagnose.mockResolvedValueOnce(denied);
+    await click(button(".game-path-action.retry"));
+    expect(button(".game-path-option .path-clear").disabled).toBe(true);
+    expect(button(".game-path-modal").textContent).toContain("복구 폴더 확인 불가");
+    expect(install()).toBeNull();
+    expect(clear).not.toHaveBeenCalled();
+    expect(setup).not.toHaveBeenCalled();
+    await select("POE1");
+    expect(install().disabled).toBe(false);
+  },
+);
+
+it.each(["read-failed", "context-unavailable", "unknown"])(
+  "blocks an uncertain installation and refreshes home on user recheck (%s)", async (reason) => {
+    const data = missing("Kakao Games", "POE1");
+    if (reason === "read-failed") data.registry.state = reason;
+    else if (reason === "context-unavailable") data.config.state = reason;
+    else Object.assign(data.config, { path: "C:\\POE1", state: "found", verification: "unknown" });
+    diagnose.mockResolvedValueOnce(data);
+    await click(install());
+    expect(install()).toBeNull();
+    expect(setup).not.toHaveBeenCalled();
+    expect(diagnose).toHaveBeenLastCalledWith("Kakao Games", "POE1");
+    diagnose.mockClear().mockRejectedValueOnce(new Error("busy"));
+    await click(button(".game-path-action.retry"));
+    expect(diagnose).toHaveBeenCalledExactlyOnceWith("Kakao Games", "POE1", true);
+    expect(install().disabled).toBe(true);
+
+    const valid = missing("Kakao Games", "POE1");
+    Object.assign(valid.config, { path: "C:\\POE1", state: "found", verification: "valid" });
+    diagnose.mockResolvedValueOnce(valid);
+    const status = vi.spyOn(window.electronAPI, "getGameStatus").mockResolvedValueOnce({
+      gameId: "POE1", serviceId: "Kakao Games", status: "idle",
+    });
+    const retry = button(".game-path-action.retry");
+    await act(async () => { retry.click(); retry.click(); });
+    expect(diagnose).toHaveBeenCalledTimes(2);
+    expect(diagnose).toHaveBeenLastCalledWith("Kakao Games", "POE1", true);
+    expect(status).toHaveBeenCalledExactlyOnceWith("POE1", "Kakao Games");
+    expect(install().textContent).toContain("설치 경로 확인됨");
+    await click(button(".game-path-modal-footer .ghost"));
+    expect(button(".main-start__link").textContent).toContain("게임 시작");
+    expect(setup).not.toHaveBeenCalled();
+  },
+);
+
 it("waits for the new selection before enabling the installer", async () => {
   let resolve!: (d: GameInstallPathDiagnostics) => void;
   diagnose.mockImplementationOnce(
@@ -445,4 +571,197 @@ it("keeps the picker exclusive with install, close, and repeated controller acti
   expect(install().disabled).toBe(true);
   await act(async () => done());
   expect(install().disabled).toBe(false);
+});
+
+const removalButton = () => button(".game-remove-action");
+const removalCancel = () => button(".game-removal-modal [data-gamepad-cancel]");
+const removalNext = () => button(".game-removal-modal .primary");
+const removalConfirm = () => button(".game-removal-modal .danger");
+
+async function openRemoval(game: ActiveGame, service: ServiceChannel) {
+  expect(removalButton()).toBeNull();
+  await click(button(".game-path-modal-footer .ghost"));
+  const preview = vi.fn<ElectronAPI["previewGameRemoval"]>(async () => ({
+    ok: true, token: "preview-token", path: "C:\\Fixture\\" + game,
+    fileCount: 1234, sizeBytes: 1.5 * 1024 ** 3,
+  }));
+  const remove = vi.fn<ElectronAPI["removeGame"]>(async () => ({ ok: true }));
+  window.electronAPI.previewGameRemoval = preview;
+  window.electronAPI.removeGame = remove;
+  const installed = missing(service, game);
+  Object.assign(installed.config, { path: "C:\\Fixture\\" + game, state: "found", verification: "valid" });
+  if (game === "POE1" && service === "Kakao Games") diagnose.mockResolvedValueOnce(installed);
+  await act(async () => { window.dispatchEvent(new CustomEvent("open-game-path-diagnostic-modal")); });
+  if (service === "GGG") {
+    expect(removalButton().disabled).toBe(true);
+    if (game === "POE1") diagnose.mockResolvedValueOnce(installed);
+    await click(button(".game-path-service-select .game-path-context-trigger"));
+    await click(button(".game-path-service-select .game-path-context-item:not(.is-selected)"));
+  }
+  if (game === "POE2") {
+    expect(removalButton().disabled).toBe(true);
+    diagnose.mockResolvedValueOnce(installed);
+    await select(game);
+  }
+  expect(removalButton().textContent).toContain(game);
+  expect(removalButton().disabled).toBe(false);
+  expect(preview).not.toHaveBeenCalled();
+  return { preview, remove, installed };
+}
+
+it.each(["preview", "confirmation"])(
+  "does not send follow-up requests after releasing the removal %s view", async (step) => {
+    const { preview, remove } = await openRemoval("POE2", "Kakao Games");
+    let finish!: () => void;
+    if (step === "preview") {
+      preview.mockImplementationOnce(() => new Promise((resolve) => {
+        finish = () => resolve({ ok: false, error: "경로 변경" });
+      }));
+    } else {
+      remove.mockImplementationOnce(() => new Promise((resolve) => {
+        finish = () => resolve({ ok: true });
+      }));
+    }
+    await click(removalButton());
+    if (step === "confirmation") {
+      await click(removalNext());
+      await click(removalConfirm());
+    }
+    expect(remove).toHaveBeenCalledTimes(step === "confirmation" ? 1 : 0);
+    const status = vi.spyOn(window.electronAPI, "getGameStatus");
+    const config = vi.spyOn(window.electronAPI, "getConfig");
+    diagnose.mockClear();
+    await act(async () => root.render(null));
+    await act(async () => finish());
+    expect(status).not.toHaveBeenCalled();
+    expect(config).not.toHaveBeenCalled();
+    expect(diagnose).not.toHaveBeenCalled();
+  },
+);
+
+it("reviews a selected GGG POE2 installation twice with Cancel focused at both stages", async () => {
+  const { preview, remove } = await openRemoval("POE2", "GGG");
+  await click(removalButton());
+  expect(preview).toHaveBeenCalledExactlyOnceWith("GGG", "POE2");
+  const details = button('[role="alertdialog"]').textContent;
+  for (const label of ["GGG", "POE2", "C:\\Fixture\\POE2", "1,234개", "1.5 GiB", "복구할 수 없습니다", "POE1", "Proton"]) {
+    expect(details).toContain(label);
+  }
+  expect(details).not.toContain("preview-token");
+  expect(removalConfirm()).toBeNull();
+  expect(document.activeElement).toBe(removalCancel());
+  await click(removalCancel());
+  await click(removalButton());
+  await click(removalNext());
+  expect(document.activeElement).toBe(removalCancel());
+  expect(removalConfirm().textContent).toContain("POE2 영구 삭제");
+  await click(removalCancel());
+  expect(preview).toHaveBeenCalledTimes(2);
+  expect(remove).not.toHaveBeenCalled();
+  expect(button(".game-path-game-label").textContent).toBe("POE2");
+});
+
+it("discloses reservation cleanup and a retained shared pack at both confirmation steps", async () => {
+  const { preview, remove } = await openRemoval("POE2", "Kakao Games");
+  preview.mockResolvedValueOnce({ ok: true, token: "mixed", path: "D:\\POE2",
+    fileCount: 1, sizeBytes: 1024, sharedPayloadKept: true });
+  await click(removalButton());
+  const details = () => button('[role="alertdialog"]').textContent;
+  expect(details()).toContain("Content.ggpk");
+  expect(details()).toContain("패치 예약");
+  await click(removalNext());
+  expect(details()).toContain("Content.ggpk");
+  expect(details()).toContain("패치 예약");
+  await click(removalCancel());
+  expect(remove).not.toHaveBeenCalled();
+});
+
+it("blocks stale gamepad and touch actions during a game change or cancellation", async () => {
+  const { preview, remove } = await openRemoval("POE1", "Kakao Games");
+  await click(removalButton());
+  await click(removalNext());
+  const confirm = removalConfirm();
+  await act(async () => { removalCancel().click(); confirm.click(); });
+  expect(remove).not.toHaveBeenCalled();
+  await click(button(".game-path-game-select .game-path-context-trigger"));
+  const nextGame = button(".game-path-game-select .game-path-context-item:not(.is-selected)");
+  const oldAction = removalButton();
+  await act(async () => { nextGame.click(); oldAction.click(); });
+  expect(preview).toHaveBeenCalledTimes(1);
+  expect(removalButton().disabled).toBe(true);
+  expect(removalButton().textContent).toContain("POE2");
+});
+
+it.each([
+  ["POE1", "Kakao Games"], ["POE2", "Kakao Games"], ["POE1", "GGG"], ["POE2", "GGG"],
+] as const)(
+  "removes only %s on %s once and refreshes diagnostics, config and installation status",
+  async (game, service) => {
+    const { preview, remove } = await openRemoval(game, service);
+    const action = removalButton();
+    await act(async () => { action.click(); action.click(); });
+    expect(preview).toHaveBeenCalledExactlyOnceWith(service, game);
+    await click(removalNext());
+    let finish!: () => void;
+    remove.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ ok: true, folderKept: true });
+    }));
+    const status = vi.spyOn(window.electronAPI, "getGameStatus");
+    const settings = vi.spyOn(window.electronAPI, "getConfig");
+    diagnose.mockClear();
+    const confirm = removalConfirm();
+    await act(async () => { confirm.click(); confirm.click(); removalCancel().click(); });
+    expect(remove).toHaveBeenCalledExactlyOnceWith(service, game, "preview-token");
+    expect(removalCancel().disabled).toBe(true);
+    expect(removalConfirm().disabled).toBe(true);
+    await act(async () => finish());
+    expect(settings).toHaveBeenCalled();
+    expect(status).toHaveBeenCalledWith(game, service);
+    expect(diagnose).toHaveBeenCalledExactlyOnceWith(service, game);
+    expect(removalButton().disabled).toBe(true);
+    expect(button(".game-path-error-banner").textContent).toContain("게임 파일을 삭제했습니다");
+    expect(button('.game-path-error-banner[role="status"]').textContent).toContain("삭제 대상 외의 파일");
+    expect(setup).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["moved", "unreadable"])("drops a stale verified path on a rejected preview (%s)", async (reason) => {
+  const { preview, remove } = await openRemoval("POE1", "Kakao Games");
+  const status = vi.spyOn(window.electronAPI, "getGameStatus");
+  diagnose.mockClear();
+  if (reason === "unreadable") diagnose.mockRejectedValueOnce(new Error("private path"));
+  preview.mockResolvedValueOnce({ ok: false, error: "대상 변경" });
+  await click(removalButton());
+  expect(status).toHaveBeenCalledWith("POE1", "Kakao Games");
+  expect(diagnose).toHaveBeenCalledExactlyOnceWith("Kakao Games", "POE1");
+  expect(button('[role="alert"]').textContent).toContain("대상 변경");
+  expect(button(".game-path-modal").textContent).not.toContain("확인됨");
+  expect(button(".game-path-modal").textContent).not.toContain("private path");
+  expect(removalButton().disabled).toBe(true);
+  expect(remove).not.toHaveBeenCalled();
+});
+
+it("rejects an unsafe preview and discards a stale token after a failed removal", async () => {
+  const { preview, remove, installed } = await openRemoval("POE1", "Kakao Games");
+  // Keep the on-disk installation valid across both rejected previews.
+  diagnose.mockResolvedValueOnce(installed).mockResolvedValueOnce(installed);
+  preview.mockResolvedValueOnce({ ok: false, error: "설치 경로가 겹칩니다." })
+    .mockRejectedValueOnce(new Error("private IPC details"));
+  await click(removalButton());
+  expect(button('[role="alert"]').textContent).toContain("설치 경로가 겹칩니다.");
+  expect(removalNext()).toBeNull();
+  await click(removalButton());
+  expect(document.body.textContent).not.toContain("private IPC details");
+  expect(remove).not.toHaveBeenCalled();
+  await click(removalButton());
+  await click(removalNext());
+  remove.mockResolvedValueOnce({ ok: false, error: "삭제 대상이 변경되었습니다." });
+  diagnose.mockResolvedValueOnce(installed);
+  await click(removalConfirm());
+  expect(button('[role="alert"]').textContent).toContain("삭제 대상이 변경되었습니다.");
+  expect(removalConfirm()).toBeNull();
+  await click(removalButton());
+  expect(preview).toHaveBeenCalledTimes(4);
+  expect(removalNext()).not.toBeNull();
+  expect(remove).toHaveBeenCalledTimes(1);
 });

@@ -144,6 +144,8 @@ export type GameInstallPathConfigState =
 
 export interface GameInstallPathConfigDiagnostic {
   source: "config";
+  recoveryPending?: true;
+  recoveryCheckFailed?: true;
   path: string | null;
   state: GameInstallPathConfigState;
   verification: GameInstallPathVerificationStatus;
@@ -153,6 +155,8 @@ export interface GameInstallPathConfigDiagnostic {
 
 export interface GameInstallPathRegistryDiagnostic {
   source: "registry";
+  recoveryPending?: true;
+  recoveryCheckFailed?: true;
   path: string | null;
   state: GameInstallPathRegistryState;
   verification: GameInstallPathVerificationStatus;
@@ -177,6 +181,14 @@ export type GameInstallPathConflictAction =
   "launcher-config-only" | "sync-registry";
 
 export type GameInstallPathClearSource = "config" | "registry";
+
+export type GameRemovalPreview =
+  | { ok: true; token: string; path: string; sizeBytes: number; fileCount: number; sharedPayloadKept?: boolean }
+  | { ok: false; error: string };
+
+export type GameRemovalResult =
+  | { ok: true; folderKept?: boolean; warning?: string }
+  | { ok: false; error: string };
 
 export type GameInstallPathSaveResult =
   | {
@@ -229,6 +241,7 @@ export interface PatchReservation {
   targetTime: string; // ISO String
   createdAt: string; // 생성일시
   retryCount?: number; // [v45] 패치 시도 횟수 추적용
+  deferredForRemoval?: true; // 설치 복구 및 외부 작업 종료 확인 전에는 자동 실행 금지
 }
 
 export interface ThemeAssets {
@@ -448,9 +461,12 @@ export interface ElectronAPI {
     serviceId: AppConfig["serviceChannel"],
     gameId: AppConfig["activeGame"],
   ) => Promise<{ ok: boolean; error?: string; busy?: boolean }>;
+  previewGameRemoval: (serviceId: ServiceChannel, gameId: ActiveGame) => Promise<GameRemovalPreview>;
+  removeGame: (serviceId: ServiceChannel, gameId: ActiveGame, token: string) => Promise<GameRemovalResult>;
   getGameInstallPathDiagnostics: (
     serviceId: AppConfig["serviceChannel"],
     gameId: AppConfig["activeGame"],
+    recheck?: boolean,
   ) => Promise<GameInstallPathDiagnostics>;
   setGameInstallPath: (
     serviceId: AppConfig["serviceChannel"],

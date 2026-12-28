@@ -1,11 +1,17 @@
 import { logger } from "../utils/logger";
 import { isWineEnvironment } from "../utils/wine";
 
+import type { PatchReservation } from "../../shared/types";
 import type { AppContext } from "../events/types";
 import type { BrowserWindow } from "electron";
 
 // Wine gaming mode has no taskbar tray to reopen a hidden launcher.
 export const startInTray = () => process.argv.includes("--hidden") && !isWineEnvironment();
+
+// Suspended reservations survive restart and wait for a fresh installation check.
+// Only a live reservation needs the Electron scheduler during gameplay.
+export const hasActiveReservations = (reservations?: readonly PatchReservation[]) =>
+  reservations?.some(item => item?.deferredForRemoval !== true) ?? false;
 
 // The returning renderer subscribes to the existing update session using
 // this flag. A failed first load must not turn the retry into a fresh boot.

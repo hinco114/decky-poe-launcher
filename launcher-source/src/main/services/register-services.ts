@@ -11,7 +11,9 @@ export function registerCoreServices(appContext: AppContext) {
   serviceManager.register(themeCacheManager);
   serviceManager.register(new ProcessWatcher(appContext));
   serviceManager.register(new LogWatcher(appContext));
-  serviceManager.register(new PatchReservationService(appContext));
+  // A crash can leave a recovery marker before a reservation hold is saved.
+  // Do not let overdue timers launch while installation states still default to idle.
+  serviceManager.register(new PatchReservationService(appContext, true));
   serviceManager.register(new UpdateSchedulerService(appContext));
 }
 

@@ -151,6 +151,8 @@ export interface ConfigChangeEvent {
     key: string;
     oldValue: unknown;
     newValue: unknown;
+    // The removal transaction awaits its own final check, even on failure.
+    removal?: { serviceId: AppConfig["serviceChannel"]; gameId: AppConfig["activeGame"] };
   };
   timestamp?: number;
 }
@@ -420,6 +422,7 @@ export interface IProcessWatcher {
 // Context passed to handlers
 export interface AppContext {
   isLauncherBusy?: () => boolean;
+  isLauncherExiting?: () => boolean;
   mainWindow: BrowserWindow | null;
   gameWindow: BrowserWindow | null;
   debugWindow: BrowserWindow | null;

@@ -438,8 +438,15 @@ img.game-path-channel-logo[alt="Grinding Gear Games"] {
   font-size: 19px;
 }
 
+.game-path-error-banner[role="status"] {
+  border-color: rgba(64, 192, 87, 0.4);
+  background: rgba(64, 192, 87, 0.08);
+  color: #8be69a;
+}
+
 .game-path-modal-footer {
   display: flex;
+  flex: none;
   justify-content: flex-end;
   gap: 10px;
   padding: 16px 22px 20px;
@@ -481,6 +488,48 @@ img.game-path-channel-logo[alt="Grinding Gear Games"] {
   border-color: rgba(250, 82, 82, 0.58);
   background: #b93f3f;
   color: #fff1f1;
+}
+
+.game-path-action.game-remove-action {
+  margin-right: auto;
+  color: #ff9d9d;
+  border-color: rgba(250, 82, 82, 0.45);
+  background: rgba(250, 82, 82, 0.08);
+}
+
+.game-path-modal.game-removal-modal {
+  width: min(620px, 92vw);
+  border-color: rgba(250, 82, 82, 0.52);
+}
+
+.game-removal-modal .game-path-confirm-content h3 {
+  color: #ff9696;
+  font-size: 18px;
+}
+
+.game-removal-modal .game-path-confirm-content .game-removal-shared {
+  color: #ffc67a;
+}
+
+.game-removal-modal .game-path-confirm-paths strong {
+  white-space: pre-wrap;
+}
+
+.game-removal-modal .game-path-confirm-content p,
+.game-removal-modal .game-path-confirm-paths strong {
+  font-size: 14px;
+}
+
+.game-removal-size {
+  margin-top: 12px;
+  color: var(--theme-accent, #dfcf99);
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.game-removal-modal .game-path-modal-footer.is-final {
+  flex-direction: row-reverse;
+  justify-content: flex-start;
 }
 
 .game-path-action.secondary,

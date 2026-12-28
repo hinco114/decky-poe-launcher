@@ -21,8 +21,10 @@ export const GameInstallCheckHandler: EventHandler<ConfigChangeEvent> = {
 
   handle: async (event, context: AppContext) => {
     const targets = getGameInstallStatusContextsForConfigChange(event, context);
+    const { removal } = event.payload;
 
     for (const { serviceId, gameId } of targets) {
+      if (removal?.serviceId === serviceId && removal.gameId === gameId) continue;
       await reconcileGameInstallStatus(context, serviceId, gameId, {
         reason: `config-change:${event.payload.key}`,
       });

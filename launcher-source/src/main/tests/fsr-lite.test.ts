@@ -14,6 +14,8 @@ import {
   fsrLiteOverrides,
   fsrLiteSettings,
   isGraphicsChangePending,
+  prepareFsrDisplayRestore,
+  previewFsrDisplayRestore,
   withGraphicsSettingChange,
 } from "../game/fsr-lite";
 import { withPoe1Settings } from "../utils/poe1-settings";
@@ -292,6 +294,204 @@ describe("POE2 MAKO renderer", () => {
     expect(isGraphicsChangePending()).toBe(false);
     expect(await fs.readdir(path.dirname(ini))).toEqual([path.basename(ini)]);
   });
+});
+
+describe("FSR Lite display settings on POE2 removal", () => {
+  it.each(["launch", "repair", "toggle", "off"] as const)(
+    "takes a fresh DISPLAY baseline when reusing a removed game directory (%s)", async mode => {
+      const proxy = path.join(game, "dxgi.dll");
+      await fs.writeFile(proxy, "player DLL");
+      await applyFsrLite(game, true);
+      const restore = await prepareFsrDisplayRestore(game, false, await previewFsrDisplayRestore(game));
+      await restore!();
+      const fresh = "[DISPLAY]\nupscale=NIS\nreflex_mode=Off\ntexture_quality=Low\nrenderer_type=DirectX12\n";
+      await fs.writeFile(ini, fresh);
+      if (mode === "repair") await fs.unlink(proxy);
+      if (mode !== "off") {
+        await applyFsrLite(game, true, "normal", false, mode === "toggle" ? "toggle" : "launch");
+        await applyFsrLite(game, true);
+        expect(await fs.readFile(ini, "utf8")).toContain("upscale=DLSS");
+      }
+      await applyFsrLite(game, false);
+      expect(await fs.readFile(ini, "utf8")).toBe(fresh);
+      expect(await fs.readFile(proxy, "utf8")).toBe("player DLL");
+      expect(await fs.readdir(game)).not.toContain(".poe-fsr-lite-display-reset");
+    },
+  );
+
+  it.each(["before", "after"] as const)("keeps Vulkan chosen %s removal through same-path reinstall", async when => {
+    await fs.writeFile(ini, "[DISPLAY]\nrenderer_type=DirectX12\nupscale=NIS\nreflex_mode=On\n");
+    await applyFsrLite(game, true);
+    const fresh = "[DISPLAY]\nrenderer_type=Vulkan\nupscale=FSR\nreflex_mode=On\n";
+    if (when === "before") await fs.writeFile(ini, fresh);
+    const restore = await prepareFsrDisplayRestore(game, false);
+    await restore!();
+    if (when === "after") await fs.writeFile(ini, fresh);
+    const save = () => { throw new Error("save failed"); };
+    await expect(applyFsrLite(game, true, "normal", false, "toggle", save)).rejects.toThrow("save failed");
+    expect(await fs.readFile(ini, "utf8")).toBe(fresh);
+    await applyFsrLite(game, true);
+    await applyFsrLite(game, false);
+    expect(await fs.readFile(ini, "utf8")).toBe(fresh);
+  });
+
+  it("rejects a same-size backup edit between preview and confirmation", async () => {
+    await applyFsrLite(game, true);
+    const manifest = path.join(game, ".poe-fsr-lite.json");
+    const preview = await previewFsrDisplayRestore(game);
+    const before = await fs.readFile(ini, "utf8");
+    const original = await fs.readFile(manifest, "utf8");
+    const edit = original.replace('"upscale":"FSR"', '"upscale":"NIS"');
+    expect(edit).not.toBe(original);
+    await fs.writeFile(manifest, edit);
+    await expect(prepareFsrDisplayRestore(game, false, preview)).rejects.toThrow("변경");
+    expect(await fs.readFile(ini, "utf8")).toBe(before);
+    expect(await fs.readFile(manifest, "utf8")).toBe(edit);
+  });
+
+  it("keeps unrelated files at the display marker path during removal and reinstall", async () => {
+    await applyFsrLite(game, true);
+    const before = await fs.readFile(ini, "utf8");
+    const marker = path.join(game, ".poe-fsr-lite-display-reset");
+    await fs.writeFile(marker, "player file");
+    await expect(prepareFsrDisplayRestore(game, false)).rejects.toThrow("복원 정보");
+    await expect(applyFsrLite(game, false)).rejects.toThrow("복원 정보");
+    expect(await fs.readFile(marker, "utf8")).toBe("player file");
+    expect(await fs.readFile(ini, "utf8")).toBe(before);
+  });
+
+  it("expires the old DISPLAY baseline even if the game INI vanished before removal", async () => {
+    await applyFsrLite(game, true);
+    await fs.unlink(ini);
+    const restore = await prepareFsrDisplayRestore(game, false, await previewFsrDisplayRestore(game));
+    await restore?.();
+    await expect(fs.access(ini)).rejects.toThrow();
+    const fresh = "[DISPLAY]\nupscale=DLSS\nreflex_mode=Off\nrenderer_type=DirectX12\n";
+    await fs.writeFile(ini, fresh);
+    await applyFsrLite(game, true);
+    await applyFsrLite(game, false);
+    expect(await fs.readFile(ini, "utf8")).toBe(fresh);
+  });
+
+  it.each(["concurrent edit", "disabled elsewhere"])(
+    "retires only the old local DISPLAY baseline after removal (%s)", async mode => {
+      await applyFsrLite(game, true);
+      const active = mode === "concurrent edit";
+      const fresh = "[DISPLAY]\nupscale=DLSS\nreflex_mode=Off\ntexture_quality=Low\nrenderer_type=DirectX12\n";
+      if (!active) await fs.writeFile(ini, fresh);
+      const manifest = path.join(game, ".poe-fsr-lite.json");
+      const previous = await fs.readFile(manifest, "utf8");
+      const restore = await prepareFsrDisplayRestore(game, false, await previewFsrDisplayRestore(game), active);
+      if (active) {
+        await fs.writeFile(ini, fresh);
+        await expect(restore!()).rejects.toThrow("변경");
+      } else {
+        await restore!();
+      }
+      expect(await fs.readFile(ini, "utf8")).toBe(fresh);
+      expect(await fs.readFile(manifest, "utf8")).toBe(previous);
+      await applyFsrLite(game, true);
+      await applyFsrLite(game, false);
+      expect(await fs.readFile(ini, "utf8")).toBe(fresh);
+    },
+  );
+
+  it.each([".poe-fsr-lite.json", "dxgi.dll"])("does not mark a changed installation as detached (%s)", async file => {
+    await applyFsrLite(game, true);
+    const before = await fs.readFile(ini, "utf8");
+    const restore = await prepareFsrDisplayRestore(game, false, await previewFsrDisplayRestore(game), false);
+    await fs.appendFile(path.join(game, file), " ");
+    await expect(restore!()).rejects.toThrow("변경");
+    expect(await fs.readdir(game)).not.toContain(".poe-fsr-lite-display-reset");
+    expect(await fs.readFile(ini, "utf8")).toBe(before);
+  });
+
+  it("defers restoration until removal succeeds and keeps each folder's own proxy backup", async () => {
+    const before = await fs.readFile(ini, "utf8");
+    const proxy = path.join(game, "dxgi.dll");
+    const manifest = path.join(game, ".poe-fsr-lite.json");
+    const opti = path.join(game, "OptiScaler.ini");
+    await fs.writeFile(proxy, "first user proxy");
+    await applyFsrLite(game, true);
+    await fs.appendFile(opti, "\n; edited by user\n");
+    const read = () => Promise.all([proxy, manifest, opti].map(file => fs.readFile(file, "utf8")));
+    const files = await read();
+    const restore = await prepareFsrDisplayRestore(game, false);
+    expect(await fs.readFile(ini, "utf8")).toContain("upscale=DLSS");
+    expect(restore).toBeDefined();
+    await restore!();
+    expect(await read()).toEqual(files);
+    expect(await fs.readFile(ini, "utf8")).toBe(before);
+
+    const moved = path.join(temporary, "New Game");
+    await fs.mkdir(moved);
+    await fs.writeFile(path.join(moved, "dxgi.dll"), "second user proxy");
+    await applyFsrLite(moved, true);
+    await applyFsrLite(moved, false);
+    expect(await fs.readFile(ini, "utf8")).toBe(before);
+    expect(await fs.readFile(path.join(moved, "dxgi.dll"), "utf8")).toBe("second user proxy");
+    expect(await read()).toEqual(files);
+  });
+
+  it("preserves MAKO and the player's edits to managed and unrelated fields", async () => {
+    await applyFsrLite(game, true);
+    const settings = "[DISPLAY]\nupscale=NIS\nreflex_mode=off\nrenderer_type=DirectX12\ntexture_quality=Low\n";
+    await fs.writeFile(ini, settings);
+    const restore = await prepareFsrDisplayRestore(game, true);
+    await restore!();
+    expect(await fs.readFile(ini, "utf8")).toBe(settings.replace("reflex_mode=off", "reflex_mode=On"));
+  });
+
+  it("does not create a missing game INI or apply an unrelated manifest", async () => {
+    expect(await prepareFsrDisplayRestore(game, false)).toBeUndefined();
+    await applyFsrLite(game, true);
+    const proxy = path.join(game, "dxgi.dll");
+    await fs.writeFile(proxy, "unrelated proxy");
+    await expect(prepareFsrDisplayRestore(game, false)).rejects.toThrow("변경");
+    expect(await fs.readFile(proxy, "utf8")).toBe("unrelated proxy");
+    await fs.unlink(ini);
+    expect(await prepareFsrDisplayRestore(game, false)).toBeUndefined();
+    await expect(fs.access(ini)).rejects.toThrow();
+  });
+
+  it("checks ownership again when publishing the restored INI", async () => {
+    await applyFsrLite(game, true);
+    const current = await fs.readFile(ini, "utf8");
+    const restore = await prepareFsrDisplayRestore(game, false);
+    const replace = FsrFiles.prototype.replace;
+    const change = vi.spyOn(FsrFiles.prototype, "replace").mockImplementationOnce(
+      async function (this: FsrFiles, ...args) {
+        await fs.writeFile(path.join(game, "dxgi.dll"), "new user proxy");
+        return replace.apply(this, args);
+      },
+    );
+    try {
+      await expect(restore!()).rejects.toThrow("변경");
+    } finally {
+      change.mockRestore();
+    }
+    expect(await fs.readFile(ini, "utf8")).toBe(current);
+    expect(await fs.readFile(path.join(game, "dxgi.dll"), "utf8")).toBe("new user proxy");
+    expect(await fs.readdir(path.dirname(ini))).toEqual([path.basename(ini)]);
+  });
+
+  it.each(["running", "manifest", "proxy", "settings", "documents", "disk"])(
+    "does not overwrite graphics after a change during removal (%s)", async change => {
+      await applyFsrLite(game, true);
+      const restore = await prepareFsrDisplayRestore(game, false);
+      expect(restore).toBeDefined();
+      if (change === "running") state.running = true;
+      if (change === "manifest") await fs.appendFile(path.join(game, ".poe-fsr-lite.json"), " ");
+      if (change === "proxy") await fs.writeFile(path.join(game, "dxgi.dll"), "other");
+      if (change === "settings") await fs.appendFile(ini, "framerate_limit=41\n");
+      if (change === "documents") state.documents = path.join(temporary, "Other");
+      if (change === "disk") state.failIni = true;
+      const current = await fs.readFile(ini, "utf8");
+      await expect(restore!()).rejects.toThrow();
+      expect(await fs.readFile(ini, "utf8")).toBe(current);
+      expect(isGraphicsChangePending()).toBe(false);
+    },
+  );
 });
 
 describe("FSR Lite installation ownership", () => {

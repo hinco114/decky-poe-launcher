@@ -411,15 +411,24 @@ export const UpdateInstallHandler: EventHandler<UIUpdateInstallEvent> = {
 
   condition: () => true,
 
-  handle: async (event, _context: AppContext) => {
+  handle: async (event, context: AppContext) => {
     if (isWineEnvironment()) {
       try {
-        await restartForPortableLauncherUpdate(_context.isLauncherBusy);
+        await restartForPortableLauncherUpdate(context.isLauncherBusy);
       } catch (error) {
-        sendStatus(_context, { state: "error", message: String(error), isSilent: false });
+        sendStatus(context, { state: "error", message: String(error), isSilent: false });
         // Restart can lose the race to a game while verifying the ZIP.
-        _context.onPortableUpdateSettled?.();
+        context.onPortableUpdateSettled?.();
       }
+      return;
+    }
+    // Native cleanup closes the registry session used by game removal.
+    // Reject before touching it, even if this request bypassed the renderer.
+    if (context.isLauncherBusy?.()) {
+      sendStatus(context, {
+        state: "error", isSilent: false,
+        message: "진행 중인 작업이 끝난 후 업데이트를 다시 시도해 주세요.",
+      });
       return;
     }
     const isSilent = event.payload?.isSilent ?? true;

@@ -138,4 +138,23 @@ describe("Wine game process identity", () => {
     expect(processes.map(({ pid }) => pid)).toEqual([11, 12, 13]);
     expect(processes[2].path).toBe("C:\\Path of Exile 2\\PathOfExile_KG.exe");
   });
+
+  it("rejects empty or failed fresh scans before removal, and skips vanished PIDs", async () => {
+    const unavailable = [{ pid: -1, name: "", path: "" }];
+    const check = () => getProcessesInfo([game, "Client.exe"], [], unavailable, true);
+    scan.list.mockResolvedValueOnce([]).mockResolvedValueOnce(["10", "15"])
+      .mockResolvedValueOnce(["10", "14"]);
+    expect(await check()).toBe(unavailable);
+    expect(await check()).toBe(unavailable);
+    expect(await check()).toEqual([]);
+  });
+
+  it("does not reuse or invalidate the idle PID exclusion cache for a fresh scan", async () => {
+    const names = [game, "PackCheck.exe"];
+    scan.list.mockResolvedValueOnce(["16"]).mockResolvedValueOnce(["16"]).mockResolvedValueOnce(["16"]);
+    scan.open.mockResolvedValueOnce(commandFile("steam.exe\0")).mockResolvedValueOnce(commandFile(path + "\0"));
+    expect(await getProcessesInfo(names)).toEqual([]);
+    expect(await getProcessesInfo(names, [], [], true)).toMatchObject([{ pid: 16 }]);
+    expect(await getProcessesInfo(names)).toEqual([]);
+  });
 });

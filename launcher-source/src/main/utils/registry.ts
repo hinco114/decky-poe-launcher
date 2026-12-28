@@ -26,6 +26,8 @@ import {
   ServiceChannel,
 } from "../../shared/types";
 import { ContextProvider } from "../context-provider";
+import { checkGameInstallStatus } from "../game/GameInstallStatusCheck";
+import { RECOVERY_CHECK_FAILED, RECOVERY_MESSAGE, REMOVAL_STAGE } from "../game/removal-state";
 import { setConfigWithEvent } from "../utils/config-utils";
 import { logger } from "../utils/logger";
 import { scanSteamDeckGameInstallPath } from "../utils/steamdeck-scan";
@@ -331,8 +333,15 @@ export const runPowerShell = async (
 };
 
 const toOutputString = (value: string | Buffer | undefined): string => {
-  if (Buffer.isBuffer(value)) return value.toString("utf8");
-  return value ?? "";
+  if (!Buffer.isBuffer(value)) return value ?? "";
+  const text = value.toString("utf8");
+  if (!text.includes("\uFFFD")) return text;
+  // Korean reg.exe can write CP949 to a redirected pipe.
+  try {
+    return new TextDecoder("euc-kr", { fatal: true }).decode(value);
+  } catch {
+    return text;
+  }
 };
 
 const formatError = (error: unknown): string => {
@@ -353,35 +362,14 @@ const isMissingPathError = (error: unknown): boolean => {
   );
 };
 
-const parseRegQueryValue = (
-  stdout: string,
-  key: string,
-): { found: boolean; value: string | null; state: "found" | "value-empty" } => {
-  const lowerKey = key.toLowerCase();
-
-  for (const line of stdout.split(/\r?\n/)) {
-    const match = line.trimStart().match(/^(.*?)\s+REG_\S+\s*(.*)$/i);
-    if (!match) continue;
-
-    if (match[1].trim().toLowerCase() === lowerKey) {
-      const value = match[2].trim();
-      return {
-        found: true,
-        value: value || null,
-        state: value ? "found" : "value-empty",
-      };
-    }
-  }
-
-  return { found: false, value: null, state: "value-empty" };
-};
-
 const parsePowerShellRegistryOutput = (stdout: string): RegistryReadResult => {
   const lines = stdout
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean);
   const marker = lines[0];
+  if (!marker || lines.length !== (marker === "__REG_VALUE_FOUND__" ? 2 : 1))
+    return { ok: false, error: "Incomplete or unexpected PowerShell registry output." };
 
   if (marker === "__REG_KEY_MISSING__") {
     return { ok: true, value: null, state: "key-missing" };
@@ -395,22 +383,60 @@ const parsePowerShellRegistryOutput = (stdout: string): RegistryReadResult => {
     return { ok: true, value: null, state: "value-empty" };
   }
 
-  if (marker === "__REG_VALUE_FOUND__") {
-    const value = lines.slice(1).join("\n").trim();
-    return {
-      ok: true,
-      value: value || null,
-      state: value ? "found" : "value-empty",
-    };
-  }
-
-  const value = stdout.trim();
-  return {
-    ok: true,
-    value: value || null,
-    state: value ? "found" : "value-missing",
-  };
+  const value = marker === "__REG_VALUE_FOUND__" ? lines[1] : marker;
+  return { ok: true, value, state: "found" };
 };
+
+type RegQuery =
+  | { state: "success"; lines: string[] }
+  | { state: "missing"; wineValueMissing: boolean }
+  | { state: "failed"; error: string };
+
+// reg.exe uses exit 1 for access denied, syntax errors and missing entries.
+// Require an explicit absence message from Windows or Wine. Unknown languages,
+// mixed diagnostics and blank responses cannot establish a safe removal.
+const isMissingRegistryEntry = (message: string, queryingValue: boolean) => {
+  const text = message.replace(/\.$/, "").toLowerCase();
+  return text === "error: the system was unable to find the specified registry key or value" ||
+    text === "오류: 시스템이 지정된 레지스트리 키 또는 값을 찾을 수 없습니다" ||
+    text === "error: missing key" ||
+    text === "reg: unable to find the specified registry key" ||
+    text === "reg: 지정한 레지스트리 키를 찾을 수 없습니다" ||
+    (queryingValue && (
+      text === "error: missing value" ||
+      text === "reg: unable to find the specified registry value" ||
+      text === "reg: 지정한 레지스트리 값을 찾을 수 없습니다"
+    ));
+};
+
+const runRegQuery = (queryPath: string, key?: string) =>
+  new Promise<RegQuery>((resolve) => {
+    execFile(
+      "reg.exe",
+      key === undefined ? ["query", queryPath] : ["query", queryPath, "/v", key],
+      { windowsHide: true, timeout: 5000, encoding: "buffer" },
+      (error, stdout, stderr) => {
+        const failure = error as ExecFileError | null;
+        const output = toOutputString(stdout || failure?.stdout).trim();
+        const diagnostic = toOutputString(stderr || failure?.stderr).trim();
+        if (failure || diagnostic) {
+          const message = [output, diagnostic].filter(Boolean).join("\n");
+          if (String(failure?.code) === "1" && isMissingRegistryEntry(message, key !== undefined)) {
+            const wineValueMissing = /^reg: (?:unable to find the specified registry value|지정한 레지스트리 값을 찾을 수 없습니다)\.?$/i.test(message);
+            resolve({ state: "missing", wineValueMissing });
+          } else
+            resolve({ state: "failed", error: diagnostic || formatError(failure) });
+          return;
+        }
+
+        const lines = output.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+        if ((key !== undefined && !lines.length) || output.includes("\uFFFD") || output.includes("\0"))
+          resolve({ state: "failed", error: "Unreadable reg.exe response." });
+        else
+          resolve({ state: "success", lines });
+      },
+    );
+  });
 
 const queryRegistryWithRegExe = async (
   regPath: string,
@@ -421,59 +447,41 @@ const queryRegistryWithRegExe = async (
     return { ok: false, error: `Unsupported registry path: ${regPath}` };
   }
 
-  return new Promise<RegistryReadResult>((resolve) => {
-    execFile(
-      "reg.exe",
-      ["query", queryPath, "/v", key],
-      { windowsHide: true, timeout: 5000 },
-      (error, stdout, stderr) => {
-        if (!error) {
-          const parsed = parseRegQueryValue(toOutputString(stdout), key);
-          resolve({
-            ok: true,
-            value: parsed.value,
-            state: parsed.found ? parsed.state : "value-missing",
-          });
-          return;
-        }
+  const first = await runRegQuery(queryPath, key);
+  // Windows reports a missing key and missing value with the same message.
+  // A successful follow-up must actually list the requested key, and may
+  // include a newly registered value that must be preserved.
+  const listing = first.state === "missing";
+  const result = listing ? await runRegQuery(queryPath) : first;
+  if (result.state === "failed") return { ok: false, error: result.error };
+  if (result.state === "missing") return { ok: true, value: null, state: "key-missing" };
 
-        const execError = error as ExecFileError;
-        if (execError.code === 1 || execError.code === "1") {
-          execFile(
-            "reg.exe",
-            ["query", queryPath],
-            { windowsHide: true, timeout: 5000 },
-            (pathError) => {
-              if (!pathError) {
-                resolve({ ok: true, value: null, state: "value-missing" });
-                return;
-              }
+  const invalid = { ok: false, error: "Unexpected reg.exe query output." } as const;
+  const header = standardizeRegPath(regPath).replace(/^Registry::/, "").toLowerCase();
+  const lines = result.lines;
+  // Wine omits the parent header when a key has no values. Accept empty
+  // output or direct subkeys only after an explicit missing-value response
+  // followed by a successful listing of this exact key.
+  if (first.state === "missing" && first.wineValueMissing && lines.every(line =>
+    line.toLowerCase().startsWith(header + "\\") && /^[^\\\p{Cc}]+$/u.test(line.slice(header.length + 1))))
+    return { ok: true, value: null, state: "value-missing" };
+  if (lines[0]?.toLowerCase() === header) lines.shift();
+  else if (listing) return invalid;
 
-              const pathExecError = pathError as ExecFileError;
-              if (pathExecError.code === 1 || pathExecError.code === "1") {
-                resolve({ ok: true, value: null, state: "key-missing" });
-                return;
-              }
-
-              resolve({
-                ok: false,
-                error: formatError(pathExecError),
-              });
-            },
-          );
-          return;
-        }
-
-        resolve({
-          ok: false,
-          error:
-            toOutputString(execError.stderr) ||
-            toOutputString(stderr) ||
-            formatError(execError),
-        });
-      },
-    );
-  });
+  let found: RegistryReadResult | undefined;
+  for (const line of lines) {
+    if (listing && line.toLowerCase().startsWith(header + "\\")) continue;
+    const match = line.match(/^(.*?)\s+REG_(\w+)(?:\s+(.*))?$/i);
+    if (!match) return invalid;
+    if (match[1].toLowerCase() !== key.toLowerCase()) {
+      if (listing) continue;
+      return invalid;
+    }
+    if (found || !/^(?:SZ|EXPAND_SZ)$/i.test(match[2])) return invalid;
+    const value = match[3]?.trim() || null;
+    found = { ok: true, value, state: value ? "found" : "value-empty" };
+  }
+  return found ?? (listing ? { ok: true, value: null, state: "value-missing" } : invalid);
 };
 
 const readRegistryValueDetailed = async (
@@ -484,7 +492,7 @@ const readRegistryValueDetailed = async (
   const psCommand = `
       $path = "${finalPath}"
       $name = "${key}"
-      if (-not (Test-Path -LiteralPath $path)) {
+      if (-not (Test-Path -LiteralPath $path -ErrorAction Stop)) {
         Write-Output "__REG_KEY_MISSING__"
       } else {
         $item = Get-Item -LiteralPath $path -ErrorAction Stop
@@ -508,6 +516,7 @@ const readRegistryValueDetailed = async (
     const { stdout, stderr, code } = await runPowerShell(psCommand);
 
     if (code === 0) {
+      if (stderr?.trim()) return { ok: false, error: stderr.trim() };
       return parsePowerShellRegistryOutput(stdout);
     }
 
@@ -561,20 +570,24 @@ const writeRegistryWithRegExe = async (
 const deleteRegistryWithRegExe = async (
   regPath: string,
   key: string,
+  expectedPath?: string,
+  canDelete?: () => Promise<boolean>,
 ): Promise<boolean> => {
   const deletePath = toRegExePath(regPath);
   if (!deletePath) return false;
 
   // 값이 없으면 reg.exe delete가 오류를 내므로, 없는 경우를 성공으로 간주
   const current = await queryRegistryWithRegExe(regPath, key);
-  if (
-    current.ok &&
-    current.state !== "found" &&
-    current.state !== "value-empty"
-  ) {
+  if (!current.ok) return false;
+  if (expectedPath !== undefined && !areSameInstallPath(current.value, expectedPath))
+    return false;
+  if (current.state !== "found" && current.state !== "value-empty") {
     return true;
   }
 
+  // Wine's final query runs in a separate process. A new installation can
+  // have the very same path string, so validate again after that wait.
+  if (canDelete && !await canDelete()) return false;
   return new Promise<boolean>((resolve) => {
     execFile(
       "reg.exe",
@@ -624,30 +637,38 @@ export const deleteRegistryValue = async (
   regPath: string,
   key: string,
   useAdmin: boolean = false,
+  expectedPath?: string,
+  canDelete?: () => Promise<boolean>,
 ): Promise<boolean> => {
   try {
     const finalPath = standardizeRegPath(regPath);
     const safePath = escapePowerShellSingleQuotedString(finalPath);
     const safeKey = escapePowerShellSingleQuotedString(key);
+    // Recheck the exact value read by the uninstall operation in the same
+    // PowerShell invocation. Never interpolate a user path as script text.
+    const guard = expectedPath === undefined ? "" : `
+          $actual = ([string]$item.GetValue($name)).Trim()
+          if ([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($actual)) -cne '${Buffer.from(expectedPath).toString("base64")}') { return }`;
 
     const psCommand = `
       $path = '${safePath}'
       $name = '${safeKey}'
       if (Test-Path -LiteralPath $path) {
         $item = Get-Item -LiteralPath $path -ErrorAction Stop
-        if ($item.GetValueNames() -contains $name) {
+        if ($item.GetValueNames() -contains $name) {${guard}
           Remove-ItemProperty -LiteralPath $path -Name $name -ErrorAction Stop
+          ${guard ? 'Write-Output "__REG_VALUE_REMOVED__"' : ""}
         }
       }
     `.trim();
 
-    const { code } = await runPowerShell(psCommand, useAdmin);
-    if (code === 0) return true;
+    const { code, stdout } = await runPowerShell(psCommand, useAdmin);
+    if (code === 0) return !guard || stdout.trim() === "__REG_VALUE_REMOVED__";
 
     // [SteamDeck] PowerShell이 없는 Wine 환경 폴백 (읽기 폴백과 대칭)
-    return await deleteRegistryWithRegExe(regPath, key);
+    return await deleteRegistryWithRegExe(regPath, key, expectedPath, canDelete).catch(() => false);
   } catch (_e) {
-    return deleteRegistryWithRegExe(regPath, key).catch(() => false);
+    return deleteRegistryWithRegExe(regPath, key, expectedPath, canDelete).catch(() => false);
   }
 };
 
@@ -659,6 +680,33 @@ const getGameExecutablePath = (
 const isAbsoluteInstallPath = (folder: string) =>
   path.win32.isAbsolute(folder) && path.win32.parse(folder).root !== "\\";
 
+// Keep "not present" separate from "cannot inspect". Neither discovery nor
+// manual edits may silently lose the reference to a pending recovery.
+async function recoveryIssue(folder: string) {
+  try {
+    await fs.lstat(path.join(folder, REMOVAL_STAGE));
+    return { recoveryPending: true, error: RECOVERY_MESSAGE } as const;
+  } catch (error) {
+    if (!isMissingPathError(error))
+      return { recoveryCheckFailed: true, error: RECOVERY_CHECK_FAILED } as const;
+  }
+}
+
+// Bulk edits in the debug settings must respect the same recovery guard as
+// the path picker. Only examine the old slots an edit would actually lose.
+export async function checkInstallPathEdits(previous: unknown, next: unknown) {
+  const before = normalizeGameInstallPaths(previous);
+  const after = normalizeGameInstallPaths(next);
+  for (const service of Object.keys(before) as ServiceChannel[]) {
+    for (const game of Object.keys(before[service]) as ActiveGame[]) {
+      const folder = before[service][game];
+      if (!folder || !isAbsoluteInstallPath(folder) || folder === after[service][game]) continue;
+      const issue = await recoveryIssue(folder);
+      if (issue) throw new Error(issue.error);
+    }
+  }
+}
+
 export const verifyGameInstallPath = async (
   serviceId: AppConfig["serviceChannel"],
   installPath: string,
@@ -667,6 +715,8 @@ export const verifyGameInstallPath = async (
   status: InstallPathVerificationStatus;
   executablePath: string;
   error?: string;
+  recoveryPending?: true;
+  recoveryCheckFailed?: true;
 }> => {
   // Registry values and settings from older launchers did not necessarily
   // pass through the folder picker. Never resolve them against our own cwd.
@@ -676,6 +726,12 @@ export const verifyGameInstallPath = async (
       executablePath: getGameExecutablePath(serviceId, installPath),
       error: "드라이브 문자가 포함된 전체 게임 설치 경로를 선택해 주세요.",
     };
+  // Check only the exclusive transaction marker. Never search the entire
+  // install folder or attempt to repair files as a side effect of discovery.
+  const issue = await recoveryIssue(installPath);
+  if (issue)
+    return { status: "unknown", executablePath: getGameExecutablePath(serviceId, installPath),
+      ...issue };
   let blocked: { executablePath: string; error: string } | undefined;
   for (const name of GAME_CLIENTS[serviceId]) {
     const executablePath = path.join(installPath, name);
@@ -754,16 +810,6 @@ const writeRegistryInstallPath = async (
   return writeRegistryValue(registryInfo.path, registryInfo.key, installPath);
 };
 
-const deleteRegistryInstallPath = async (
-  serviceId: AppConfig["serviceChannel"],
-  gameId: AppConfig["activeGame"],
-): Promise<boolean> => {
-  const registryInfo = GAME_INSTALL_REGISTRY_MAP[serviceId]?.[gameId];
-  if (!registryInfo) return false;
-
-  return deleteRegistryValue(registryInfo.path, registryInfo.key);
-};
-
 const getRegistryInstallPathLabel = (
   serviceId: AppConfig["serviceChannel"],
   gameId: AppConfig["activeGame"],
@@ -834,6 +880,8 @@ const probeGameInstallPath = async (
     }
 
     configuredVerifyError = configuredStatus.error;
+    if (configuredStatus.recoveryPending || configuredStatus.recoveryCheckFailed)
+      return { path: null, verifyError: configuredVerifyError, diagnostics: ["config=recovery-pending"] };
     diagnostics.push(
       formatPathCheckFailure(
         serviceId,
@@ -852,7 +900,18 @@ const probeGameInstallPath = async (
   // [SteamDeck] 레지스트리 탐지가 실패했을 때, 모든 Proton 프리픽스를 스캔해
   // 알려진 설치 폴더를 찾는 리눅스식 폴백. 찾으면 config에 저장해 다음부터는
   // 스캔 없이 바로 쓴다.
-  const trySteamDeckScan = async (): Promise<InstallPathResolution | null> => {
+  const fallback = async (candidate: string, source: "deck-scan" | "registry", registry?: string):
+    Promise<InstallPathResolution> => {
+    // A previous location can enter recovery while the registry or another
+    // Proton prefix is being scanned. Only pay for this on a fallback.
+    for (const prior of new Set([configuredPath.path, registry])) {
+      if (!prior || prior === candidate || !isAbsoluteInstallPath(prior)) continue;
+      const issue = await recoveryIssue(prior);
+      if (issue) return { path: null, verifyError: issue.error, diagnostics: ["fallback=recovery-blocked"] };
+    }
+    return { path: candidate, source, diagnostics };
+  };
+  const trySteamDeckScan = async (registry?: string): Promise<InstallPathResolution | null> => {
     const scannedPath = await scanSteamDeckGameInstallPath(
       serviceId,
       gameId,
@@ -877,7 +936,7 @@ const probeGameInstallPath = async (
     }
 
     diagnostics.push(`deck-scan=found (${scannedPath})`);
-    return { path: scannedPath, source: "deck-scan", diagnostics };
+    return fallback(scannedPath, "deck-scan", registry);
   };
 
   const registryResult = await readRegistryInstallPath(serviceId, gameId);
@@ -904,8 +963,10 @@ const probeGameInstallPath = async (
   );
 
   if (registryStatus.status === "valid") {
-    return { path: registryResult.value, source: "registry", diagnostics };
+    return fallback(registryResult.value, "registry");
   }
+  if (registryStatus.recoveryPending || registryStatus.recoveryCheckFailed)
+    return { path: null, verifyError: registryStatus.error, diagnostics: ["registry=recovery-pending"] };
 
   diagnostics.push(
     formatPathCheckFailure(
@@ -917,7 +978,7 @@ const probeGameInstallPath = async (
     ),
   );
 
-  const deckResolution = await trySteamDeckScan();
+  const deckResolution = await trySteamDeckScan(registryResult.value);
   if (deckResolution) return deckResolution;
 
   return {
@@ -983,12 +1044,19 @@ const getRecommendedInstallPathSource = (
 };
 
 /**
- * Reads and verifies both saved config and registry paths without updating config.
+ * Ordinary callers only inspect saved paths. An explicit user recheck also
+ * refreshes the installation status used by the home screen and reservations.
  */
 export const getGameInstallPathDiagnostics = async (
   serviceId: AppConfig["serviceChannel"],
   gameId: AppConfig["activeGame"],
+  recheck = false,
 ): Promise<GameInstallPathDiagnostics> => {
+  if (recheck) {
+    const context = ContextProvider.get();
+    if (!context) throw new Error("런처 초기화 후 경로를 다시 확인해 주세요.");
+    await checkGameInstallStatus(getGameInstallationStatus, context, serviceId, gameId, { reason: "manual-path-recheck" });
+  }
   const configuredPath = getConfiguredGameInstallPath(serviceId, gameId);
   const configDiagnostic: GameInstallPathConfigDiagnostic = {
     source: "config",
@@ -1004,6 +1072,8 @@ export const getGameInstallPathDiagnostics = async (
       gameId,
     );
     configDiagnostic.verification = verification.status;
+    if (verification.recoveryPending) configDiagnostic.recoveryPending = true;
+    if (verification.recoveryCheckFailed) configDiagnostic.recoveryCheckFailed = true;
     configDiagnostic.executablePath = verification.executablePath;
     configDiagnostic.error = verification.error;
   }
@@ -1027,6 +1097,8 @@ export const getGameInstallPathDiagnostics = async (
       gameId,
     );
     registryDiagnostic.verification = verification.status;
+    if (verification.recoveryPending) registryDiagnostic.recoveryPending = true;
+    if (verification.recoveryCheckFailed) registryDiagnostic.recoveryCheckFailed = true;
     registryDiagnostic.executablePath = verification.executablePath;
     registryDiagnostic.error = verification.error;
   }
@@ -1034,6 +1106,11 @@ export const getGameInstallPathDiagnostics = async (
   const hasPathConflict =
     Boolean(configDiagnostic.path && registryDiagnostic.path) &&
     !(await sameInstallDirectory(configDiagnostic.path, registryDiagnostic.path));
+
+  const current = getConfiguredGameInstallPath(serviceId, gameId);
+  if (current.state !== configuredPath.state || current.path !== configuredPath.path ||
+      current.otherPath !== configuredPath.otherPath)
+    throw new Error("설치 경로를 확인하는 동안 경로가 바뀌었습니다. 다시 확인해 주세요.");
 
   return {
     serviceId,
@@ -1090,12 +1167,15 @@ export const setGameInstallPath = async (
     };
   }
 
-  if (before.otherPath !== getConfiguredGameInstallPath(serviceId, gameId).otherPath) {
+  const prior = before.path && isAbsoluteInstallPath(before.path) &&
+    !areSameInstallPath(before.path, normalizedInstallPath) && await recoveryIssue(before.path);
+  const current = getConfiguredGameInstallPath(serviceId, gameId);
+  if (prior || before.path !== current.path || before.otherPath !== current.otherPath) {
     return {
       ok: false,
       path: normalizedInstallPath,
       verification: "unknown",
-      error: "검사 중 다른 게임의 설치 경로가 변경되었습니다. 다시 확인해 주세요.",
+      error: prior ? prior.error : "검사 중 게임의 설치 경로가 변경되었습니다. 다시 확인해 주세요.",
       diagnostics: await getGameInstallPathDiagnostics(serviceId, gameId),
     };
   }
@@ -1127,7 +1207,18 @@ export const clearGameInstallPath = async (
   gameId: AppConfig["activeGame"],
   source: GameInstallPathClearSource,
 ): Promise<GameInstallPathClearResult> => {
+  const refused = async (error: string) => ({
+    ok: false as const, source, error,
+    diagnostics: await getGameInstallPathDiagnostics(serviceId, gameId),
+  });
+  const changed = "설치 경로를 확인하지 못했거나 경로가 변경되었습니다. 다시 확인해 주세요.";
   if (source === "config") {
+    const before = getConfiguredGameInstallPath(serviceId, gameId).path;
+    if (before && isAbsoluteInstallPath(before)) {
+      const issue = await recoveryIssue(before);
+      if (issue) return refused(issue.error);
+      if (before !== getConfiguredGameInstallPath(serviceId, gameId).path) return refused(changed);
+    }
     const context = ContextProvider.get();
     if (!context) {
       return {
@@ -1157,7 +1248,17 @@ export const clearGameInstallPath = async (
     };
   }
 
-  const deleted = await deleteRegistryInstallPath(serviceId, gameId);
+  const entry = GAME_INSTALL_REGISTRY_MAP[serviceId]?.[gameId];
+  if (!entry) return refused(changed);
+  const current = await readRegistryValueDetailed(entry.path, entry.key);
+  if (!current.ok) return refused(changed);
+  if (current.value && isAbsoluteInstallPath(current.value)) {
+    const issue = await recoveryIssue(current.value);
+    if (issue) return refused(issue.error);
+  }
+  const original = current.value;
+  const deleted = !original || await deleteRegistryValue(entry.path, entry.key, false, original,
+    async () => !isAbsoluteInstallPath(original) || !await recoveryIssue(original));
   if (!deleted) {
     return {
       ok: false,
@@ -1173,6 +1274,68 @@ export const clearGameInstallPath = async (
     diagnostics: await getGameInstallPathDiagnostics(serviceId, gameId),
   };
 };
+
+// Files are already gone. Compare each source with its own snapshot, since
+// two drive aliases can no longer be resolved to the same directory.
+export async function clearRemovedGamePaths(
+  serviceId: ServiceChannel,
+  gameId: ActiveGame,
+  expected: GameInstallPathDiagnostics,
+  stillRemoved?: () => Promise<boolean>,
+): Promise<boolean> {
+  const entry = GAME_INSTALL_REGISTRY_MAP[serviceId]?.[gameId];
+  const configPath = expected.config.path;
+  const registryPath = expected.registry.path;
+  if (!entry || expected.serviceId !== serviceId || expected.gameId !== gameId ||
+      expected.registry.registryPath !== entry.path || expected.registry.registryValueName !== entry.key ||
+      (expected.registry.state === "found") !== Boolean(registryPath) ||
+      (expected.config.state === "found") !== Boolean(configPath) ||
+      expected.hasPathConflict || expected.registry.state === "read-failed" ||
+      expected.config.state === "context-unavailable" || (!configPath && !registryPath))
+    return false;
+
+  const unchangedConfig = () => {
+    const config = ContextProvider.get()?.getConfig() as AppConfig | undefined;
+    if (!config) return;
+    const current = config.gameInstallPaths?.[serviceId]?.[gameId] || null;
+    if (current === configPath || areSameInstallPath(current, configPath))
+      return config;
+  };
+
+  try {
+    const current = await readRegistryValueDetailed(entry.path, entry.key);
+    if (!current.ok || (stillRemoved && !await stillRemoved()) || !unchangedConfig()) return false;
+    if (registryPath) {
+      if (!current.value || !areSameInstallPath(current.value, registryPath) ||
+          !(await deleteRegistryValue(entry.path, entry.key, false, current.value,
+            async () => (!stillRemoved || await stillRemoved()) && !!unchangedConfig())))
+        return false;
+    } else if (current.value) return false;
+
+    // Registry I/O may have overlapped an edit. Copy only the target slots
+    // from the latest settings, preserving even the spelling of other paths.
+    if (registryPath && stillRemoved && !await stillRemoved()) return false;
+    const config = unchangedConfig();
+    if (!config) return false;
+    const paths = config.gameInstallPaths;
+    if (configPath) {
+      setConfigWithEvent(CONFIG_KEYS.GAME_INSTALL_PATHS, {
+        ...paths,
+        [serviceId]: { ...paths[serviceId], [gameId]: "" },
+      }, { serviceId, gameId });
+    }
+    const resolutions = config.gameInstallPathConflictResolutions;
+    if (resolutions?.[serviceId]?.[gameId]) {
+      setConfigWithEvent(CONFIG_KEYS.GAME_INSTALL_PATH_CONFLICT_RESOLUTIONS, {
+        ...resolutions,
+        [serviceId]: { ...resolutions[serviceId], [gameId]: null },
+      });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export const resolveGameInstallPathConflict = async (
   serviceId: AppConfig["serviceChannel"],
@@ -1252,6 +1415,20 @@ export const resolveGameInstallPathConflict = async (
     };
   }
 
+  if (action !== "sync-registry" || diagnostics.registry.recoveryPending || diagnostics.registry.recoveryCheckFailed ||
+      diagnostics.registry.state === "read-failed") {
+    return { ok: false, action, path: configPath, verification: "unknown", diagnostics,
+      error: diagnostics.registry.recoveryPending ? RECOVERY_MESSAGE : RECOVERY_CHECK_FAILED };
+  }
+  // Verifying the selected client can take time on removable storage.
+  // Never replace a newly registered or recovering destination.
+  const latest = await readRegistryInstallPath(serviceId, gameId);
+  const issue = registryPath && isAbsoluteInstallPath(registryPath) && await recoveryIssue(registryPath);
+  if (issue || !latest.ok || latest.value !== registryPath ||
+      getConfiguredGameInstallPath(serviceId, gameId).path !== configPath) {
+    return { ok: false, action, path: configPath, verification: "unknown", diagnostics,
+      error: issue ? issue.error : "설치 경로가 변경되었거나 확인되지 않았습니다. 경로를 다시 확인해 주세요." };
+  }
   const written = await writeRegistryInstallPath(serviceId, gameId, configPath);
   if (!written) {
     return {

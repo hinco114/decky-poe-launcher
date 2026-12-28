@@ -21,6 +21,8 @@ import {
   GameInstallPathConflictResolveResult,
   GameInstallPathClearResult,
   GameInstallPathClearSource,
+  GameRemovalPreview,
+  GameRemovalResult,
   GameInstallPathDiagnostics,
   GameInstallPathSaveResult,
 } from "../shared/types";
@@ -42,11 +44,23 @@ contextBridge.exposeInMainWorld("electronAPI", {
     gameId: AppConfig["activeGame"],
   ): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke("game-install:run-setup", serviceId, gameId),
+  previewGameRemoval: (
+    serviceId: AppConfig["serviceChannel"],
+    gameId: AppConfig["activeGame"],
+  ): Promise<GameRemovalPreview> =>
+    ipcRenderer.invoke("game-install:preview-removal", serviceId, gameId),
+  removeGame: (
+    serviceId: AppConfig["serviceChannel"],
+    gameId: AppConfig["activeGame"],
+    token: string,
+  ): Promise<GameRemovalResult> =>
+    ipcRenderer.invoke("game-install:remove", serviceId, gameId, token),
   getGameInstallPathDiagnostics: (
     serviceId: AppConfig["serviceChannel"],
     gameId: AppConfig["activeGame"],
+    recheck?: boolean,
   ): Promise<GameInstallPathDiagnostics> =>
-    ipcRenderer.invoke("game-install-path:get-diagnostics", serviceId, gameId),
+    ipcRenderer.invoke("game-install-path:get-diagnostics", serviceId, gameId, recheck === true),
   setGameInstallPath: (
     serviceId: AppConfig["serviceChannel"],
     gameId: AppConfig["activeGame"],

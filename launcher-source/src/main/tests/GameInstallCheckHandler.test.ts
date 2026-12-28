@@ -46,6 +46,19 @@ describe("GameInstallCheckHandler", () => {
     ).toHaveBeenCalledWith(configChangeEvent);
   });
 
+  it("leaves only the removed channel and game to its explicit final check", async () => {
+    const removal = { gameId: "POE2", serviceId: "Kakao Games" } as const;
+    mocks.getGameInstallStatusContextsForConfigChange.mockReturnValue([
+      removal, { ...removal, gameId: "POE1" }, { ...removal, serviceId: "GGG" },
+    ]);
+    await GameInstallCheckHandler.handle({
+      ...configChangeEvent, payload: { key: "gameInstallPaths", oldValue: {}, newValue: {}, removal },
+    }, {} as AppContext);
+    expect(mocks.reconcileGameInstallStatus.mock.calls.map(call => call.slice(1, 3))).toEqual([
+      ["Kakao Games", "POE1"], ["GGG", "POE2"],
+    ]);
+  });
+
   it("reconciles every install status context affected by the config change", async () => {
     mocks.getGameInstallStatusContextsForConfigChange.mockReturnValue([
       { gameId: "POE2", serviceId: "Kakao Games" },

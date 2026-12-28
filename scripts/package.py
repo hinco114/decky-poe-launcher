@@ -13,7 +13,8 @@ else:
     from launcher_layout import LAUNCHER, page_aligned_launcher
 
 ROOT = Path(__file__).resolve().parents[1]
-FEATURES = ['Electron exit and automatic return during gameplay',
+FEATURES = ['Separate POE1 and POE2 game removal with confirmation and recovery checks',
+            'Electron exit and automatic return during gameplay',
             'Steam-selected Proton for launcher and game',
             'Use Decky frame generation profiles',
             'LSFG-VK / MAKO mutually exclusive', 'FSR 4.1.2 INT8 Lite + OptiScaler 0.9.5',

@@ -25,6 +25,8 @@ import {
   KakaoMaintenanceInfo,
   KakaoGameStarterMigrationRequest,
   GameInstallPathDiagnostics,
+  GameRemovalPreview,
+  GameRemovalResult,
 } from "../shared/types";
 import { GGG_DOWNLOAD_URLS, SUPPORT_URLS } from "../shared/urls";
 
@@ -60,6 +62,7 @@ import TitleBar from "./components/TitleBar";
 import UpdateModal from "./components/UpdateModal";
 import { useGameState } from "./contexts/GameStateContext";
 import { VersionService, RemoteVersions } from "./services/VersionService";
+import { needsPathRecheck } from "./utils/game-path-protection";
 import { getGameStartButtonLabel } from "./utils/game-start-label";
 import { logger } from "./utils/logger";
 import { applyThemeColors, DEFAULT_THEME_COLORS } from "./utils/theme";
@@ -83,8 +86,12 @@ type GamePathModalState = {
   serviceId: AppConfig["serviceChannel"];
   diagnostics: GameInstallPathDiagnostics | null;
   busy: boolean;
+  recheck?: boolean;
   installing?: boolean;
   installError?: string;
+  checkingRemoval?: boolean;
+  removalPreview?: Extract<GameRemovalPreview, { ok: true }>;
+  removalMessage?: string;
   errorMessage?: string;
   highlightManual?: boolean;
   showRegistrySyncConfirm?: boolean;
@@ -97,8 +104,11 @@ type GamePathSource = "config" | "registry";
 async function selectedPathDiagnostics(
   serviceId: AppConfig["serviceChannel"],
   gameId: AppConfig["activeGame"],
+  recheck = false,
 ) {
-  const diagnostics = await window.electronAPI.getGameInstallPathDiagnostics(serviceId, gameId);
+  const diagnostics = recheck
+    ? await window.electronAPI.getGameInstallPathDiagnostics(serviceId, gameId, true)
+    : await window.electronAPI.getGameInstallPathDiagnostics(serviceId, gameId);
   if (diagnostics.serviceId !== serviceId || diagnostics.gameId !== gameId) {
     throw new Error("선택한 게임과 경로 확인 결과가 다릅니다.");
   }
@@ -266,6 +276,9 @@ function App() {
   const [gamePathModalState, setGamePathModalState] =
     useState<GamePathModalState | null>(null);
   const changingPath = useRef(false);
+  // A late diagnostic reply must not issue a second IPC (especially setup)
+  // after the launcher view has been released. Main owns any active deletion.
+  useEffect(() => () => { changingPath.current = false; }, []);
   const [patchModalState, setPatchModalState] = useState<{
     isOpen: boolean;
     mode: "confirm" | "progress" | "done" | "error";
@@ -1278,12 +1291,23 @@ function App() {
   const handleChannelChange = (channel: AppConfig["serviceChannel"]) =>
     changeSelection("serviceChannel", channel);
 
+  const refreshPathStatus = useCallback((gameId: string, serviceId: string) => {
+    if (!changingPath.current) return;
+    // A saved, cleared or rechecked path invalidates the old Start/Install action.
+    // Reuse the selection check so closing the dialog cannot bypass it.
+    if (statusKey === `${gameId}_${serviceId}`) {
+      setStatusAttempt((attempt) => attempt + 1);
+    } else {
+      void syncGameState(gameId, serviceId);
+    }
+  }, [statusKey, syncGameState]);
+
   const openGamePathModal = useCallback(
     async (
       mode: GamePathModalMode,
       serviceId: AppConfig["serviceChannel"],
       gameId: AppConfig["activeGame"],
-      options?: { highlightManual?: boolean },
+      options?: { highlightManual?: boolean; recheck?: boolean },
     ) => {
       if (changingPath.current || repairPending.current ||
           selectionPending.current || graphicsPending.current) return;
@@ -1298,6 +1322,7 @@ function App() {
         gameId,
         diagnostics: null,
         busy: true,
+        recheck: options?.recheck,
         highlightManual: options?.highlightManual ?? false,
       };
       // Lock before React paints the new selection. A controller and a tap
@@ -1307,7 +1332,8 @@ function App() {
 
       // Only the current selection may finish loading, even after A → B → A.
       try {
-        const diagnostics = await selectedPathDiagnostics(serviceId, gameId);
+        const diagnostics = await selectedPathDiagnostics(serviceId, gameId, options?.recheck);
+        if (options?.recheck) refreshPathStatus(gameId, serviceId);
         setGamePathModalState((current) =>
           current === request ? { ...request, diagnostics, busy: false } : current,
         );
@@ -1325,7 +1351,7 @@ function App() {
         changingPath.current = false;
       }
     },
-    [],
+    [refreshPathStatus],
   );
 
   const handleGamePathContextChange = useCallback(
@@ -1354,9 +1380,11 @@ function App() {
         graphicsPending.current || selectionPending.current || repairPending.current) return;
     changingPath.current = true;
     try {
-      if (gamePathModalState.installError) {
+      if (gamePathModalState.installError || gamePathModalState.removalMessage) {
         setGamePathModalState((current) =>
-          current === gamePathModalState ? { ...current, installError: undefined } : current,
+          current === gamePathModalState
+            ? { ...current, installError: undefined, removalMessage: undefined }
+            : current,
         );
       }
       await action();
@@ -1364,16 +1392,6 @@ function App() {
       changingPath.current = false;
     }
   };
-
-  const refreshPathStatus = useCallback((gameId: string, serviceId: string) => {
-    // A saved or cleared path invalidates the old Start/Install action.
-    // Reuse the selection check so closing the dialog cannot bypass it.
-    if (statusKey === `${gameId}_${serviceId}`) {
-      setStatusAttempt((attempt) => attempt + 1);
-    } else {
-      void syncGameState(gameId, serviceId);
-    }
-  }, [statusKey, syncGameState]);
 
   const handleUseGamePath = useCallback(
     async (source: GamePathSource) => {
@@ -1533,7 +1551,9 @@ function App() {
 
   const handleClearGamePath = useCallback(
     async (source: GamePathSource, confirmed = false) => {
-      if (!window.electronAPI || !gamePathModalState) return;
+      if (!window.electronAPI || !gamePathModalState?.diagnostics) return;
+      const path = gamePathModalState.diagnostics[source];
+      if (path.recoveryPending || path.recoveryCheckFailed) return;
 
       if (source === "registry" && !confirmed) {
         setGamePathModalState((current) =>
@@ -1680,9 +1700,105 @@ function App() {
     [gamePathModalState, refreshPathStatus],
   );
 
+  const previewGameRemoval = async () => {
+    if (gamePathModalState?.mode !== "diagnostic" || !gamePathModalState.diagnostics) return;
+    const { serviceId, gameId } = gamePathModalState;
+    const request = {
+      ...gamePathModalState,
+      busy: true,
+      checkingRemoval: true,
+      manualSaveToastId: undefined,
+      removalMessage: undefined,
+      errorMessage: undefined,
+    };
+    setGamePathModalState(request);
+    let preview: GameRemovalPreview;
+    try {
+      preview = await window.electronAPI.previewGameRemoval(serviceId, gameId);
+    } catch {
+      preview = { ok: false, error: "삭제할 게임 파일을 확인하지 못했습니다." };
+    }
+    if (!changingPath.current) return;
+    const ready = { ...request, busy: false, checkingRemoval: false };
+    if (preview?.ok && preview.token && preview.path && preview.fileCount > 0 &&
+        Number.isFinite(preview.sizeBytes) && preview.sizeBytes >= 0) {
+      setGamePathModalState((current) =>
+        current === request ? { ...ready, removalPreview: preview } : current,
+      );
+      return;
+    }
+
+    // The executable may have moved since the dialog opened. Keep the
+    // original failure visible, but never reuse a stale verified path.
+    refreshPathStatus(gameId, serviceId);
+    const diagnostics = await selectedPathDiagnostics(serviceId, gameId).catch(() => null);
+    setGamePathModalState((current) => current === request ? {
+      ...ready,
+      diagnostics,
+      errorMessage: (!preview?.ok && preview?.error) || "삭제할 게임 파일을 확인하지 못했습니다.",
+    } : current);
+  };
+
+  const confirmGameRemoval = async () => {
+    if (!gamePathModalState?.removalPreview) return;
+    const { serviceId, gameId, removalPreview } = gamePathModalState;
+    const request = { ...gamePathModalState, busy: true };
+    setGamePathModalState(request);
+    let result: GameRemovalResult;
+    try {
+      result = await window.electronAPI.removeGame(serviceId, gameId, removalPreview.token);
+    } catch {
+      result = { ok: false, error: "게임 삭제 결과를 확인하지 못했습니다." };
+    }
+    if (!changingPath.current) return;
+
+    // Even a failed removal may have changed files. Discard the token and
+    // recheck the selected installation without replacing newer settings.
+    refreshPathStatus(gameId, serviceId);
+    const [paths, settings] = await Promise.allSettled([
+      selectedPathDiagnostics(serviceId, gameId),
+      window.electronAPI.getConfig(),
+    ]);
+    const updated = settings.status === "fulfilled" ? settings.value as AppConfig : null;
+    if (updated?.gameInstallPaths) {
+      setConfigState((previous) => ({
+        ...previous,
+        gameInstallPaths: previous.gameInstallPaths === config.gameInstallPaths
+          ? updated.gameInstallPaths : previous.gameInstallPaths,
+        patchReservations: previous.patchReservations === config.patchReservations
+          ? updated.patchReservations ?? previous.patchReservations : previous.patchReservations,
+        gameInstallPathConflictResolutions:
+          previous.gameInstallPathConflictResolutions === config.gameInstallPathConflictResolutions
+            ? updated.gameInstallPathConflictResolutions : previous.gameInstallPathConflictResolutions,
+      }));
+    }
+    const diagnostics = paths.status === "fulfilled" ? paths.value : null;
+    const warning = result?.ok ? result.warning : result?.error || "게임 삭제 결과를 확인하지 못했습니다.";
+    const anotherInstall = diagnostics?.config.verification === "valid" ||
+      diagnostics?.registry.verification === "valid";
+    const errorMessage = [
+      warning,
+      !diagnostics && "설치 경로를 다시 확인해 주세요.",
+      !updated?.gameInstallPaths && "런처 설정을 다시 불러오지 못했습니다.",
+    ].filter(Boolean).join(" ");
+    setGamePathModalState((current) => current === request ? {
+      ...request,
+      busy: false,
+      diagnostics,
+      removalPreview: undefined,
+      removalMessage: result?.ok
+        ? `${serviceId} · ${gameId} 게임 파일을 삭제했습니다.` +
+          (result.folderKept ? " 설치 폴더와 삭제 대상 외의 파일은 남겨 두었습니다." : "") +
+          (anotherInstall ? " 실행 가능한 설치 경로가 다시 감지됐습니다. 경로를 확인해 주세요." : "")
+        : undefined,
+      errorMessage: errorMessage || undefined,
+    } : current);
+  };
+
   const handleGamePathInstall = useCallback(async () => {
     if (!gamePathModalState?.diagnostics) return;
-    const { serviceId, gameId } = gamePathModalState;
+    const { serviceId, gameId, diagnostics } = gamePathModalState;
+    if (needsPathRecheck(diagnostics)) return;
     if (serviceId === "GGG") {
       // GGG has a dedicated, explicitly labelled browser action.
       try {
@@ -1710,7 +1826,9 @@ function App() {
     // Recheck on each explicit install request, even after canceling a picker.
     try {
       const latest = await selectedPathDiagnostics(serviceId, gameId);
-      if (latest.config.verification === "valid" || latest.registry.verification === "valid") {
+      if (!changingPath.current) return;
+      if (needsPathRecheck(latest) ||
+          latest.config.verification === "valid" || latest.registry.verification === "valid") {
         setGamePathModalState((current) => current === request
           ? { ...request, busy: false, installing: false, diagnostics: latest }
           : current);
@@ -1796,6 +1914,7 @@ function App() {
         "missing",
         config.serviceChannel,
         config.activeGame,
+        { recheck: true },
       );
       return;
     }
@@ -2091,6 +2210,16 @@ function App() {
         busy={gamePathModalState?.busy ?? false}
         installing={gamePathModalState?.installing}
         installError={gamePathModalState?.installError}
+        checkingRemoval={gamePathModalState?.checkingRemoval}
+        removalPreview={gamePathModalState?.removalPreview}
+        removalMessage={gamePathModalState?.removalMessage}
+        onPreviewRemoval={() => void runPathChange(previewGameRemoval)}
+        onConfirmRemoval={() => void runPathChange(confirmGameRemoval)}
+        onCancelRemoval={() => void runPathChange(async () => {
+          setGamePathModalState((current) => current?.removalPreview
+            ? { ...current, removalPreview: undefined }
+            : current);
+        })}
         errorMessage={gamePathModalState?.errorMessage}
         highlightManual={gamePathModalState?.highlightManual ?? false}
         showRegistrySyncConfirm={
@@ -2103,7 +2232,11 @@ function App() {
         onRetry={() => {
           if (gamePathModalState) void openGamePathModal(
             gamePathModalState.mode, gamePathModalState.serviceId, gamePathModalState.gameId,
-            { highlightManual: gamePathModalState.highlightManual },
+            {
+              highlightManual: gamePathModalState.highlightManual,
+              recheck: gamePathModalState.recheck ||
+                (!!gamePathModalState.diagnostics && needsPathRecheck(gamePathModalState.diagnostics)),
+            },
           );
         }}
         onClose={handleGamePathModalClose}

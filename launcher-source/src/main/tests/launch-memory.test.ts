@@ -3,10 +3,31 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 
 import { expect, it, vi } from "vitest";
 
-import { GameUi, loadLauncherPage, releaseHiddenLaunchWindows } from "../game/launch-memory";
+import { GameUi, hasActiveReservations, loadLauncherPage, releaseHiddenLaunchWindows } from "../game/launch-memory";
 import { logger } from "../utils/logger";
 
 import type { BrowserWindow } from "electron";
+
+it("keeps Electron for pending reservations but releases it for suspended reservations alone", () => {
+  const active = { id: "1", gameId: "POE1", serviceId: "GGG", targetTime: "", createdAt: "" } as const;
+  const paused = { ...active, id: "2", gameId: "POE2", deferredForRemoval: true } as const;
+  expect(hasActiveReservations()).toBe(false);
+  expect(hasActiveReservations([])).toBe(false);
+  expect(hasActiveReservations([paused])).toBe(false);
+  expect(hasActiveReservations([paused, active])).toBe(true);
+});
+
+it("uses the packaged index when the development server fails", async () => {
+  const win = { loadURL: vi.fn().mockRejectedValueOnce(Error("offline")), loadFile: vi.fn() };
+  const log = vi.spyOn(logger, "error").mockImplementation(() => {});
+  try {
+    await loadLauncherPage(win, "dist/index.html", true, "http://localhost:5173/", () => true);
+    expect(win.loadURL).toHaveBeenCalledOnce();
+    expect(win.loadFile).toHaveBeenCalledExactlyOnceWith("dist/index.html", { query: { resume: "1" } });
+  } finally {
+    log.mockRestore();
+  }
+});
 
 it.each([true, false])("keeps the original window mode across a load retry (resume %s)", async (resume) => {
   const win = { loadURL: vi.fn(), loadFile: vi.fn().mockRejectedValueOnce(Error("load")) };

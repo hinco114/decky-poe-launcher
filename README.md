@@ -1,24 +1,24 @@
-# Decky POE Launcher v0.1.13
+# Decky POE Launcher v0.1.14
 
-[설치 ZIP 다운로드](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.13/Decky-POE-Launcher-v0.1.13.zip) · [v0.1.13 변경 내역](https://github.com/sunim87/decky-poe-launcher/releases/tag/v0.1.13) · [버그 제보](https://github.com/sunim87/decky-poe-launcher/issues)
+[설치 ZIP 다운로드](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.14/Decky-POE-Launcher-v0.1.14.zip) · [v0.1.14 변경 내역](https://github.com/sunim87/decky-poe-launcher/releases/tag/v0.1.14) · [버그 제보](https://github.com/sunim87/decky-poe-launcher/issues)
 
 스팀덱에서 POE1·POE2를 실행할 수 있도록 비공식 런처를 설치하고 Steam 게이밍 모드의 비 Steam 라이브러리에 등록합니다.
 
-**v0.1.13에는 런처 1.4.2-sd.47(빌드 31)가 포함됩니다.**
+**v0.1.14에는 런처 1.4.2-sd.48(빌드 32)가 포함됩니다.**
 
 ## 사용법
 
 ### 기존 사용자 업데이트 방법
 
-**게임과 런처를 제거할 필요가 없습니다.** 런처를 다시 실행해 업데이트 안내에 따라 재시작하세요. 런처에 **1.4.2-sd.47**이 표시되면 런처 업데이트가 완료된 상태입니다.
+**게임과 런처를 제거할 필요가 없습니다.** 런처를 다시 실행해 업데이트 안내에 따라 재시작하세요. 런처에 **1.4.2-sd.48**이 표시되면 런처 업데이트가 완료된 상태입니다.
 
 Decky 플러그인의 설치·복구 기능도 함께 업데이트하려면 아래 순서로 진행하세요.
 
 1. 게임과 Steam의 **POE2 Launcher**를 모두 종료합니다.
-2. [Decky-POE-Launcher-v0.1.13.zip](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.13/Decky-POE-Launcher-v0.1.13.zip)을 받아 Decky Loader의 ZIP 설치 기능으로 기존 플러그인에 덮어 설치합니다.
+2. [Decky-POE-Launcher-v0.1.14.zip](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.14/Decky-POE-Launcher-v0.1.14.zip)을 받아 Decky Loader의 ZIP 설치 기능으로 기존 플러그인에 덮어 설치합니다.
 3. Decky의 **Decky POE Launcher → 런처 설치/복구**를 한 번 누릅니다. **런처 설치**만 보이면 해당 버튼을 누르세요. 기존 게임 파일과 Proton 환경은 유지됩니다.
 
-`POE-Launcher-runtime-v0.1.13.zip`과 `launcher-update.json`은 자동 업데이트용입니다. Decky에는 **Decky-POE-Launcher**로 시작하는 ZIP을 설치하세요.
+`POE-Launcher-runtime-v0.1.14.zip`과 `launcher-update.json`은 자동 업데이트용입니다. Decky에는 **Decky-POE-Launcher**로 시작하는 ZIP을 설치하세요.
 
 ### 게임 실행과 자동 복귀
 
@@ -111,7 +111,27 @@ POE1·POE2는 실행 전에 기본 그래픽 캐시의 상태를 확인합니다
 
 공유 Proton 환경: `~/Applications/POE2-Launcher/compatdata/`.
 
-제거는 관리한 런처, 실행 스크립트, 라이브러리 바로가기와 이미지에 한정합니다. **POE1/POE2 게임, 계정 설정, 저장 데이터와 Proton 환경은 보존합니다.** 기존 런처 등록을 설치/복구로 가져온 경우 이전 Windows 런처 프로그램 폴더도 제거하며 게임 폴더는 건드리지 않습니다. 플러그인 ZIP만 Decky에서 지우는 동작은 런처 제거 버튼과 다릅니다.
+### 게임 하나만 삭제하기
+
+1. 게임과 설치 프로그램을 종료하고 런처에서 **설정 → 게임 → 게임 경로 진단 → 열기**를 선택합니다.
+2. 서비스와 **POE1** 또는 **POE2**를 선택한 뒤 **POE1 게임 삭제** 또는 **POE2 게임 삭제**를 누릅니다.
+3. 설치 폴더, 파일 수와 용량을 확인합니다. **다음**을 누르고 게임 이름을 다시 확인한 뒤 **영구 삭제**를 누르면 휴지통을 거치지 않고 삭제됩니다.
+
+선택한 서비스와 게임의 실행 파일, `Content.ggpk` 등 확인된 게임 파일을 삭제하고 런처와 레지스트리의 설치 경로 및 해당 게임의 패치 예약을 정리합니다. **저장된 경로 삭제**는 경로 정보만 지웁니다.
+
+다른 게임, 개인 설정, 공용 스타터, Proton 환경, 로그, 백업, 루트 폴더의 DLL은 유지합니다. 카카오와 일반 클라이언트가 한 폴더에 있으면 카카오 게임 삭제 시 일반 클라이언트와 공용 데이터(`Content.ggpk`, DirectX 파일)를 보존합니다. 이 경우 표시되는 삭제 용량이 작을 수 있습니다. 다른 Proton 환경의 설치본이 발견되면 홈에 다시 게임 시작 버튼이 표시될 수 있습니다.
+
+게임이 실행 중이거나 설치 경로가 서로 겹치면 삭제할 수 없습니다. 두 게임이 실행 파일명을 공유하므로 폴더명으로 게임을 구분할 수 없거나 연결된 폴더인 경우에도 중단합니다. Steam에서 직접 설치한 게임은 Steam 라이브러리에서 제거하세요.
+
+삭제할 때만 설치 프로그램과 파일 검사 도구, 폴더에 추가된 실행 파일, 다른 게임의 등록 경로를 다시 확인합니다. 같은 폴더에 복구용 하드 링크를 만들 수 없는 저장 장치에서는 삭제를 시작하지 않습니다. 도중에 문제가 생기면 원래 파일을 복구하며 새로 생긴 파일은 덮어쓰지 않습니다.
+
+- **복구 필요**가 표시되면 `.poe-remove-recovery` 폴더와 그 안의 `.hold` 파일을 보존하고 원래 파일과 대조해 주세요. 복구가 끝나기 전에는 해당 설치본의 실행과 재설치가 제한됩니다. 삭제를 마친 뒤 정리하지 못한 파일은 가능한 경우 별도의 `.poe-remove-retained-…` 폴더에 남깁니다.
+- 복구가 끝나지 않았거나 설치 프로그램을 감지해 삭제를 중단하면 해당 게임의 예약 패치를 보류합니다. 설치나 복구를 마치고 외부 프로그램을 종료한 뒤 런처를 다시 열면 설치 상태를 확인하고 예약을 재개합니다.
+- 카카오 POE2에서 FSR을 켠 채 삭제하면 런처가 변경한 그래픽 설정을 복원합니다. 이후에 직접 바꾼 값과 사용자 DLL, 백업은 보존합니다. MAKO를 사용 중이면 DirectX 12 설정을 유지합니다.
+
+### Decky에서 런처 제거하기
+
+Decky의 **런처 및 라이브러리 제거**는 관리한 런처, 실행 스크립트, 라이브러리 바로가기와 이미지를 제거합니다. **POE1/POE2 게임, 계정 설정, 저장 데이터와 Proton 환경은 보존합니다.** 기존 런처 등록을 설치/복구로 가져온 경우 이전 Windows 런처 프로그램 폴더도 제거하며 게임 폴더는 건드리지 않습니다. 플러그인 ZIP만 Decky에서 지우는 동작은 런처 제거 버튼과 다릅니다.
 
 설치/이미지 등록이 중간에 실패하면 설치/복구로 다시 시도할 수 있습니다. Steam 라이브러리 저장을 기다리라는 메시지는 잠시 후 제거를 재시도하면 됩니다.
 
@@ -125,7 +145,7 @@ POE1·POE2는 실행 전에 기본 그래픽 캐시의 상태를 확인합니다
 
 `launcher-source/`는 수정 런처의 소스입니다. 런처의 원 라이선스는 해당 폴더의 `LICENSE`에 있습니다. 플러그인 자체는 MIT 라이선스입니다.
 
-런처 빌드용 외부 DLL은 현재 체크아웃한 소스의 `bin/release.json`과 일치하는 설치 ZIP에서 복구합니다. 예를 들어 v0.1.13에서는 `python scripts/restore_assets.py ../Decky-POE-Launcher-v0.1.13.zip`을 실행합니다. 저장소에서 관리하는 설정 파일은 그대로 유지됩니다. 이어 `launcher-source/`에서 `npm ci`, `npm run build:check` 후 electron-builder로 Windows 폴더 패키지를 만듭니다. 배포 폴더를 `python scripts/package.py <win-unpacked 경로>`로 전달합니다.
+런처 빌드용 외부 DLL은 현재 체크아웃한 소스의 `bin/release.json`과 일치하는 설치 ZIP에서 복구합니다. 예를 들어 v0.1.14에서는 `python scripts/restore_assets.py ../Decky-POE-Launcher-v0.1.14.zip`을 실행합니다. 저장소에서 관리하는 설정 파일은 그대로 유지됩니다. 이어 `launcher-source/`에서 `npm ci`, `npm run build:check` 후 electron-builder로 Windows 폴더 패키지를 만듭니다. 배포 폴더를 `python scripts/package.py <win-unpacked 경로>`로 전달합니다.
 
 패키징 과정에서 검증한 무서명 Electron 실행 파일만 4KiB 경계에 맞춰 Wine에서 코드 페이지를 공유할 수 있게 합니다. 원본 빌드 폴더와 게임 실행 파일은 그대로 유지됩니다. Electron 빌드가 달라지면 기본 파일이 그대로 들어가므로 `scripts/launcher_layout.py`의 대상과 실제 메모리 공유 여부를 다시 확인하세요. `--reuse-payload`는 기존 ZIP을 재사용하므로 새 배치를 적용하지 않습니다.
 

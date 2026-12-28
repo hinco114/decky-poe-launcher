@@ -19,6 +19,7 @@ const mocks = vi.hoisted(() => ({
   write: vi.fn(),
   clearCache: vi.fn(),
   reconcile: vi.fn(async () => {}),
+  inspectPaths: vi.fn(),
   context: {},
   error: vi.fn(),
 }));
@@ -58,6 +59,9 @@ vi.mock("../utils/steamdeck-scan", () => ({
 vi.mock("../game/GameInstallStatusReconciler", () => ({
   reconcileGameInstallStatus: mocks.reconcile,
 }));
+vi.mock("../utils/registry", () => ({
+  getGameInstallPathDiagnostics: mocks.inspectPaths,
+}));
 
 let setupFile: Buffer;
 let chunk: number;
@@ -65,6 +69,7 @@ let readEnd: number;
 let child: EventEmitter & { unref: ReturnType<typeof vi.fn> };
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.inspectPaths.mockResolvedValue({ config: {}, registry: {} });
   setupFile = windowsBinaryFixture(false);
   chunk = readEnd = Infinity;
   child = Object.assign(new EventEmitter(), { unref: vi.fn() });
@@ -87,6 +92,61 @@ afterEach(() => {
 });
 
 describe("official game setup completion", () => {
+  it("does not start an installer if the same folder gained a client during download", async () => {
+    const config = { path: "D:\\POE2", verification: "missing" };
+    mocks.inspectPaths.mockResolvedValueOnce({config, registry: {}})
+      .mockResolvedValueOnce({config: {...config, verification: "valid"}, registry: {}});
+    const result = await runGameSetupInstaller("Kakao Games", "POE2");
+    expect(result.ok).toBe(false);
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(mocks.rm).toHaveBeenCalledOnce();
+    expect(isGameSetupActive()).toBe(false);
+  });
+
+  it.each(["config", "registry"] as const)("blocks unresolved %s paths before downloading", async source => {
+    mocks.inspectPaths.mockResolvedValueOnce({ config: {}, registry: {},
+      [source]: { path: "D:\\PRIVATE", verification: "unknown", error: "PRIVATE" } });
+    const result = await runGameSetupInstaller("Kakao Games", "POE1");
+    expect(result.ok).toBe(false);
+    expect(result.error).not.toContain("PRIVATE");
+    expect(mocks.download).not.toHaveBeenCalled();
+    expect(isGameSetupActive()).toBe(false);
+  });
+
+  it.each(["config", "registry", "changed", "error", "read-failed"])(
+    "rechecks %s at launch after downloading and releases temporary files and lock", async source => {
+      mocks.inspectPaths.mockResolvedValueOnce({config: {}, registry: {}});
+      if (source === "error") mocks.inspectPaths.mockRejectedValueOnce(new Error("PRIVATE"));
+      else if (source === "changed") mocks.inspectPaths.mockResolvedValueOnce({config: {path: "D:\\PRIVATE"}, registry: {}});
+      else if (source === "read-failed") mocks.inspectPaths.mockResolvedValueOnce({config: {}, registry: {state: "read-failed"}});
+      else mocks.inspectPaths.mockResolvedValueOnce({config: {}, registry: {}, [source]: {recoveryPending: true}});
+      const result = await runGameSetupInstaller("Kakao Games", "POE2");
+      expect(result.ok).toBe(false);
+      expect(result.error).not.toContain("PRIVATE");
+      expect(mocks.download).toHaveBeenCalledOnce();
+      expect(mocks.spawn).not.toHaveBeenCalled();
+      expect(mocks.rm).toHaveBeenCalledOnce();
+      expect(isGameSetupActive()).toBe(false);
+      expect((await runGameSetupInstaller("Kakao Games", "POE2")).ok).toBe(true);
+    });
+
+  it.each(["config", "registry", "read error"])("checks for pending recovery inside the setup lock (%s)", async source => {
+    mocks.inspectPaths.mockImplementationOnce(async () => {
+      expect(isGameSetupActive()).toBe(true);
+      if (source === "read error") throw new Error("PRIVATE");
+      return { config: {}, registry: {}, [source]: { recoveryPending: true } };
+    });
+    const blocked = await runGameSetupInstaller("Kakao Games", "POE2");
+    expect(mocks.inspectPaths).toHaveBeenCalledExactlyOnceWith("Kakao Games", "POE2");
+    expect(blocked.ok).toBe(false);
+    expect(blocked.error).toContain(source === "read error" ? "설치 경로" : ".poe-remove-recovery");
+    expect(blocked.error).not.toContain("PRIVATE");
+    expect(mocks.download).not.toHaveBeenCalled();
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(isGameSetupActive()).toBe(false);
+    expect((await runGameSetupInstaller("Kakao Games", "POE1")).ok).toBe(true);
+  });
+
   it.each(["POE1", "POE2"] as const)("rejects early EOF but accepts a complete %s installer read in fragments", async game => {
     chunk = 7;
     readEnd = 63;

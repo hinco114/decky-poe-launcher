@@ -108,11 +108,12 @@ export const getProcessesInfo = async (
   processNames: string[],
   knownProcesses: ProcessInfo[] = [],
   onUnavailable: ProcessInfo[] = knownProcesses,
+  fresh = false,
 ): Promise<ProcessInfo[]> => {
   if (processNames.length === 0) return [];
 
   if (isWineEnvironment()) {
-    if (knownProcesses.length) {
+    if (!fresh && knownProcesses.length) {
       const running = await getProcessesInfoViaProcScan(
         processNames,
         knownProcesses.map(({ pid }) => String(pid)),
@@ -122,7 +123,7 @@ export const getProcessesInfo = async (
           (current.path === known.path || sameBareClient(known, current)),
       ))) return running;
     }
-    return getProcessesInfoViaProcScan(processNames, undefined, onUnavailable);
+    return getProcessesInfoViaProcScan(processNames, undefined, onUnavailable, fresh);
   }
 
   try {
@@ -196,6 +197,7 @@ const getProcessesInfoViaProcScan = async (
   processNames: string[],
   knownPids?: string[],
   onUnavailable: ProcessInfo[] = [],
+  fresh = false,
 ): Promise<ProcessInfo[]> => {
   const targets = processNames.map((n) => n.toLowerCase());
   const processes: ProcessInfo[] = [];
@@ -211,13 +213,14 @@ const getProcessesInfoViaProcScan = async (
   }
 
   const targetKey = targets.join("\0");
-  const cacheScan = !knownPids && targets.length > 1;
+  const cacheScan = !fresh && !knownPids && targets.length > 1;
   if (cacheScan && (targetKey !== excludedWineTargets || Date.now() >= excludedWinePidsExpireAt)) {
     excludedWinePids = new Set();
     excludedWineTargets = targetKey;
     excludedWinePidsExpireAt = Date.now() + 12000;
   }
   const readProcess = createWineProcessReader();
+  let sawProcess = false;
   for (const entry of entries) {
     if (!/^\d+$/.test(entry)) continue;
     if (cacheScan && excludedWinePids.has(entry)) continue;
@@ -229,6 +232,10 @@ const getProcessesInfoViaProcScan = async (
       // The full scan saw the PID. An I/O error while opening cmdline
       // does not confirm exit. Never infer a new process from that error.
       const code = (_e as NodeJS.ErrnoException).code;
+      // Disappearing processes and inaccessible system processes are normal.
+      // A fresh pre-removal check must not accept a broken /proc as idle.
+      if (fresh && !["ENOENT", "ESRCH", "ENOTDIR", "EACCES", "EPERM"].includes(code ?? ""))
+        return onUnavailable;
       if (onUnavailable.length && code !== "ENOENT" && code !== "ESRCH" && code !== "ENOTDIR") {
         const known = onUnavailable.find(({ pid }) => pid === Number(entry));
         if (known) processes.push(known);
@@ -237,6 +244,7 @@ const getProcessesInfoViaProcScan = async (
     }
 
     const { name, path, isWineLoader } = processInfo;
+    if (fresh && name) sawProcess = true;
     if (targets.includes(name)) {
       processes.push({ pid: Number(entry), name, path });
     } else if (cacheScan && name && !isWineLoader) {
@@ -244,7 +252,7 @@ const getProcessesInfoViaProcScan = async (
     }
   }
 
-  return processes;
+  return fresh && !sawProcess ? onUnavailable : processes;
 };
 
 /**
