@@ -658,6 +658,14 @@
   filter: brightness(1.1);
 }
 
+.setting-btn:disabled {
+  cursor: not-allowed;
+}
+
+.setting-btn:disabled:hover {
+  filter: none;
+}
+
 /* Footer Actions (Close/Save) */
 .settings-footer {
   padding: 20px 30px;

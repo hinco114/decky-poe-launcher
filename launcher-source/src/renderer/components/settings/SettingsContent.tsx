@@ -28,6 +28,7 @@ import {
   SettingSwitch,
   DescriptionBlock,
   DescriptionVariant,
+  KakaoAccountVerificationStatus,
   SettingChangeContext,
 } from "../../settings/types";
 import { logger } from "../../utils/logger";
@@ -58,6 +59,9 @@ const SettingItemRenderer: React.FC<{
   item: SettingItem;
   frameGeneration?: FrameGenerationControl;
   forceDisabled?: boolean;
+  disabledTitle?: string;
+  onAccountStatusChange?: (status: KakaoAccountVerificationStatus) => void;
+  getAccountStatus?: () => KakaoAccountVerificationStatus;
   initialValue: SettingValue | undefined;
   config: Record<string, SettingValue>; // Pass config for dependsOn check
   onRestartRequired: () => void;
@@ -73,6 +77,9 @@ const SettingItemRenderer: React.FC<{
   item,
   frameGeneration,
   forceDisabled,
+  disabledTitle,
+  onAccountStatusChange,
+  getAccountStatus,
   initialValue,
   config,
   onRestartRequired,
@@ -140,6 +147,7 @@ const SettingItemRenderer: React.FC<{
   const [authorityClaimed, setAuthorityClaimed] = useState(false);
 
   const [isProcessing, setIsProcessing] = useState(false);
+  const processingRef = useRef(false);
   const [reloadIndex, setReloadIndex] = useState(0);
   const reload = () => setReloadIndex((previous) => previous + 1);
 
@@ -235,6 +243,7 @@ const SettingItemRenderer: React.FC<{
         },
         getButtonText: () => buttonTextRef.current,
         getVariant: () => variantRef.current,
+        setAccountStatus: onAccountStatusChange,
         showToast: onShowToast,
       });
 
@@ -264,6 +273,7 @@ const SettingItemRenderer: React.FC<{
     onValueChange,
     addDescription,
     resetDescription,
+    onAccountStatusChange,
     onShowToast,
     refreshOnValues,
     reloadIndex,
@@ -368,6 +378,8 @@ const SettingItemRenderer: React.FC<{
       setOptions: (v) => setOptions(v),
       getButtonText: () => buttonText,
       getVariant: () => variant,
+      setAccountStatus: onAccountStatusChange,
+      getAccountStatus,
     };
 
     if ("onChangeListener" in item && item.onChangeListener) {
@@ -403,7 +415,15 @@ const SettingItemRenderer: React.FC<{
   };
 
   const handleActionClick = async (_actionId: string) => {
-    if (isProcessing || disabled || !!frameGeneration?.busy || !!forceDisabled) return;
+    if (
+      processingRef.current ||
+      isProcessing ||
+      disabled ||
+      !!frameGeneration?.busy ||
+      !!forceDisabled
+    ) {
+      return;
+    }
 
     // Create full context (same as above, could be memoized)
     const fullContext: SettingChangeContext = {
@@ -438,26 +458,32 @@ const SettingItemRenderer: React.FC<{
       setOptions: (v) => setOptions(v),
       getButtonText: () => buttonText,
       getVariant: () => variant,
+      setAccountStatus: onAccountStatusChange,
+      getAccountStatus,
     };
 
     // Priority 1: Generic listener (onClickListener)
     if ("onClickListener" in item && item.onClickListener) {
       try {
+        processingRef.current = true;
         setIsProcessing(true);
         await item.onClickListener(fullContext);
       } catch {
         onShowToast(`${item.label} 요청에 실패했습니다. 다시 시도해 주세요.`, "error");
       } finally {
+        processingRef.current = false;
         setIsProcessing(false);
       }
     }
     // Priority 2: Standard onChangeListener (for legacy support if needed)
     else if ("onChangeListener" in item && item.onChangeListener) {
       try {
+        processingRef.current = true;
         setIsProcessing(true);
         // @ts-expect-error - listener signature uses full context now
         await item.onChangeListener(true, fullContext);
       } finally {
+        processingRef.current = false;
         setIsProcessing(false);
       }
     }
@@ -548,6 +574,7 @@ const SettingItemRenderer: React.FC<{
               buttonText: buttonText,
               variant: variant,
             }}
+            title={isDisabled ? disabledTitle : undefined}
             onClick={(actionId) => handleActionClick(actionId)}
           />
         );
@@ -679,6 +706,44 @@ export const SettingsContent: React.FC<Props> = ({
   const [config, setConfig] = useState<Record<string, SettingValue>>({});
   const [restartRequired, setRestartRequired] = useState(false);
   const [animationsEnabled, setAnimationsEnabled] = useState(false);
+  const [kakaoAccountStatus, setKakaoAccountStatus] =
+    useState<KakaoAccountVerificationStatus>("checking");
+  const [prevFrameGenBusy, setPrevFrameGenBusy] = useState(
+    frameGeneration.busy,
+  );
+  if (frameGeneration.busy !== prevFrameGenBusy) {
+    setPrevFrameGenBusy(frameGeneration.busy);
+    if (frameGeneration.busy) {
+      setKakaoAccountStatus("checking");
+    }
+  }
+  const effectiveKakaoAccountStatus: KakaoAccountVerificationStatus =
+    frameGeneration.busy ? "checking" : kakaoAccountStatus;
+  const kakaoAccountStatusRef = useRef(effectiveKakaoAccountStatus);
+  useLayoutEffect(() => {
+    kakaoAccountStatusRef.current = effectiveKakaoAccountStatus;
+  });
+
+  const handleKakaoAccountStatusChange = useCallback(
+    (status: KakaoAccountVerificationStatus) => {
+      setKakaoAccountStatus(status);
+    },
+    [],
+  );
+  const getKakaoAccountStatus = useCallback(
+    () => kakaoAccountStatusRef.current,
+    [],
+  );
+  const isKakaoAccountVerified = effectiveKakaoAccountStatus === "verified";
+  const kakaoSecurityCenterDisabledTitle = frameGeneration.busy
+    ? "실행 준비나 설정 변경이 끝난 뒤 카카오 계정 확인 후 이용할 수 있습니다."
+    : effectiveKakaoAccountStatus === "checking"
+      ? "카카오 계정 정상 여부를 확인한 뒤 이용할 수 있습니다."
+      : effectiveKakaoAccountStatus === "login-required"
+        ? "카카오 계정에 로그인한 뒤 이용할 수 있습니다."
+        : effectiveKakaoAccountStatus === "error"
+          ? "카카오 계정 확인이 완료된 뒤 이용할 수 있습니다."
+          : undefined;
 
   // Load Config and Sync with Main Process
   useEffect(() => {
@@ -809,7 +874,23 @@ export const SettingsContent: React.FC<Props> = ({
                       item.id === "frameGenerationMode" ? frameGeneration : undefined
                     }
                     forceDisabled={
-                      item.id === "kakaoSecurityCenter" && frameGeneration.busy
+                      item.id === "kakaoSecurityCenter" &&
+                      !isKakaoAccountVerified
+                    }
+                    disabledTitle={
+                      item.id === "kakaoSecurityCenter"
+                        ? kakaoSecurityCenterDisabledTitle
+                        : undefined
+                    }
+                    onAccountStatusChange={
+                      item.id === "kakaoAccountId"
+                        ? handleKakaoAccountStatusChange
+                        : undefined
+                    }
+                    getAccountStatus={
+                      item.id === "kakaoSecurityCenter"
+                        ? getKakaoAccountStatus
+                        : undefined
                     }
                     config={config}
                     initialValue={currentValue}

@@ -20,6 +20,12 @@ export type SettingValue = string | number | boolean;
 
 export type DescriptionVariant = "default" | "info" | "warning" | "error";
 
+export type KakaoAccountVerificationStatus =
+  | "checking"
+  | "verified"
+  | "login-required"
+  | "error";
+
 export interface DescriptionBlock {
   id?: string;
   text: string;
@@ -56,6 +62,8 @@ export interface SettingChangeContext {
   setOptions: (options: { label: string; value: string }[]) => void;
   getButtonText: () => string;
   getVariant: () => "default" | "primary" | "danger";
+  setAccountStatus?: (status: KakaoAccountVerificationStatus) => void;
+  getAccountStatus?: () => KakaoAccountVerificationStatus;
 }
 
 /**
@@ -106,6 +114,7 @@ export interface BaseSettingItem {
     setOptions: (options: { label: string; value: string }[]) => void;
     getButtonText: () => string;
     getVariant: () => "default" | "primary" | "danger";
+    setAccountStatus?: (status: KakaoAccountVerificationStatus) => void;
   }) => void | Promise<void | (() => void)> | (() => void);
   /** 변경 시 애플리케이션 재시작이 필요한지 여부 (옵션) */
   requiresRestart?: boolean;

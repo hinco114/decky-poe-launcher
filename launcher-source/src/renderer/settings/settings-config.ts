@@ -639,12 +639,14 @@ export const SETTINGS_CONFIG: SettingsCategory[] = [
               setButtonText,
               setVariant,
               setDisabled,
+              setAccountStatus,
             }) => {
               if (!window.electronAPI) return;
 
               // Subscribe before triggering validation. Loading a cached account
               // first could start a hidden login even after leaving settings.
               const allowRetry = () => {
+                setAccountStatus?.("error");
                 setDisabled(false);
                 resetDescription();
                 addDescription("카카오 계정을 확인하지 못했습니다. 연결 상태를 확인해 주세요.", "warning");
@@ -657,11 +659,15 @@ export const SETTINGS_CONFIG: SettingsCategory[] = [
                 setDisabled(false);
                 resetDescription();
 
-                if (data.id) {
-                  addDescription(`접속 계정: ${data.id}`);
+                const verifiedId =
+                  typeof data.id === "string" ? data.id.trim() : "";
+                if (verifiedId) {
+                  setAccountStatus?.("verified");
+                  addDescription(`접속 계정: ${verifiedId}`);
                   setButtonText("연동 해제");
                   setVariant("danger");
                 } else if (data.loginRequired) {
+                  setAccountStatus?.("login-required");
                   addDescription(
                     "계정 정보 확인을 위해 로그인이 필요합니다.",
                     "warning",
@@ -671,6 +677,7 @@ export const SETTINGS_CONFIG: SettingsCategory[] = [
                 } else allowRetry();
               });
 
+              setAccountStatus?.("checking");
               resetDescription();
               setDisabled(true);
               setButtonText("확인 중...");
@@ -683,6 +690,7 @@ export const SETTINGS_CONFIG: SettingsCategory[] = [
               return () => {
                 clearTimeout(timer);
                 cleanup();
+                setAccountStatus?.("checking");
               };
             },
             onClickListener: async ({
@@ -690,6 +698,7 @@ export const SETTINGS_CONFIG: SettingsCategory[] = [
               showConfirm,
               getButtonText,
               reload,
+              setAccountStatus,
             }) => {
               if (!window.electronAPI) return;
 
@@ -714,6 +723,7 @@ export const SETTINGS_CONFIG: SettingsCategory[] = [
                         const success =
                           await window.electronAPI!.logoutSession();
                         if (success) {
+                          setAccountStatus?.("login-required");
                           showToast("[로그아웃] 완료되었습니다.");
                           // Note: Main process will likely trigger a reload or UI update if needed,
                           // or we can manually reset state here if desired.
@@ -746,8 +756,9 @@ export const SETTINGS_CONFIG: SettingsCategory[] = [
             description:
               "지정 PC 등록, 로그인 보안 설정 등을 관리할 수 있는 카카오게임즈 보안센터를 런처 내부 창으로 엽니다.",
             icon: "security",
-            onClickListener: async ({ showToast }) => {
+            onClickListener: async ({ showToast, getAccountStatus }) => {
               if (!window.electronAPI) return;
+              if (getAccountStatus && getAccountStatus() !== "verified") return;
               const opened = await window.electronAPI.openKakaoSecurityCenter();
               if (opened) {
                 showToast("카카오 보안센터 창을 열었습니다.");
