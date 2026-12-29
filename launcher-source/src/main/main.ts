@@ -3269,9 +3269,10 @@ app.on("browser-window-created", (_, window) => {
 
   // 2. Monitor Navigation for dynamic visibility
   const checkAndShow = () => {
-    // CRITICAL: Do not hide the Main UI Window or Debug Console!
+    // CRITICAL: Do not hide the Main UI Window, Debug Console, or Security Center windows!
     if (mainWindow && window === mainWindow) return;
     if (debugWindow && window === debugWindow) return;
+    if (securityCenterWindow.owns(window)) return;
     if (window.isDestroyed()) return;
 
     const url = window.webContents.getURL();

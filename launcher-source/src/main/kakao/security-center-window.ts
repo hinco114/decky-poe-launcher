@@ -2,8 +2,6 @@ import {
   BrowserWindow,
   ipcMain,
   type BrowserWindowConstructorOptions,
-  type WebContents,
-  type WebPreferences,
 } from "electron";
 
 import { currentDocument } from "./navigation";
@@ -14,12 +12,6 @@ import { safeLaunchError } from "../game/launch-preparation";
 import { logger } from "../utils/logger";
 
 export const SECURITY_CENTER_WINDOW_ARG = "--poe-security-center-window";
-
-interface ExtendedWebContents extends WebContents {
-  getWebPreferences?: () => WebPreferences & {
-    additionalArguments?: string[];
-  };
-}
 
 export interface KakaoSecurityCenterWindowManagerOptions {
   icon?: string;
@@ -46,8 +38,7 @@ function isAbortedNavigationError(error: unknown): boolean {
 export class KakaoSecurityCenterWindowManager {
   private rootWindow: BrowserWindow | null = null;
   private readonly windows = new Set<BrowserWindow>();
-  private creatingRootWindowDepth = 0;
-  private readonly pendingPopupTokens = new Set<symbol>();
+  private creatingWindowDepth = 0;
   private readonly createWindow: (
     options: BrowserWindowConstructorOptions,
   ) => BrowserWindow;
@@ -69,7 +60,7 @@ export class KakaoSecurityCenterWindowManager {
     }
 
     let win: BrowserWindow;
-    this.creatingRootWindowDepth++;
+    this.creatingWindowDepth++;
     try {
       win = this.createWindow({
         width: 1024,
@@ -88,7 +79,7 @@ export class KakaoSecurityCenterWindowManager {
         },
       });
     } finally {
-      this.creatingRootWindowDepth--;
+      this.creatingWindowDepth--;
     }
 
     this.rootWindow = win;
@@ -112,26 +103,7 @@ export class KakaoSecurityCenterWindowManager {
   claimCreatedWindow(win: BrowserWindow): boolean {
     if (this.windows.has(win)) return true;
 
-    if (this.creatingRootWindowDepth > 0) {
-      this.registerWindow(win);
-      return true;
-    }
-
-    const webContents = win.webContents as unknown as ExtendedWebContents;
-    const webPrefs = webContents?.getWebPreferences?.();
-    const hasMarker =
-      Array.isArray(webPrefs?.additionalArguments) &&
-      webPrefs.additionalArguments.includes(SECURITY_CENTER_WINDOW_ARG);
-    const matchesPendingPopup =
-      this.pendingPopupTokens.size > 0 &&
-      webPrefs?.partition === KAKAO_PARTITION &&
-      !webPrefs?.preload;
-
-    if (hasMarker || matchesPendingPopup) {
-      const firstToken = this.pendingPopupTokens.values().next().value;
-      if (firstToken !== undefined) {
-        this.pendingPopupTokens.delete(firstToken);
-      }
+    if (this.creatingWindowDepth > 0) {
       this.registerWindow(win);
       return true;
     }
@@ -199,42 +171,58 @@ export class KakaoSecurityCenterWindowManager {
         return { action: "deny" };
       }
 
-      const token = Symbol("security-center-popup");
-      this.pendingPopupTokens.add(token);
-      const timer = setTimeout(() => {
-        this.pendingPopupTokens.delete(token);
-      }, 0);
-      timer.unref?.();
-
       const hasExplicitSize = /\b(?:width|height)\s*=/i.test(
         details.features || "",
       );
 
       return {
         action: "allow",
-        overrideBrowserWindowOptions: {
-          ...(!hasExplicitSize ? { width: 1024, height: 720 } : {}),
-          minWidth: 480,
-          minHeight: 400,
-          autoHideMenuBar: true,
-          show: true,
-          ...(this.options.icon ? { icon: this.options.icon } : {}),
-          webPreferences: {
-            nodeIntegration: false,
-            contextIsolation: true,
-            partition: KAKAO_PARTITION,
-            additionalArguments: [SECURITY_CENTER_WINDOW_ARG],
-          },
+        createWindow: (options) => {
+          const inheritedWebPreferences = { ...options.webPreferences };
+          delete inheritedWebPreferences.preload;
+          const inheritedArgs = Array.isArray(
+            inheritedWebPreferences.additionalArguments,
+          )
+            ? inheritedWebPreferences.additionalArguments
+            : [];
+          const additionalArguments = inheritedArgs.includes(
+            SECURITY_CENTER_WINDOW_ARG,
+          )
+            ? inheritedArgs
+            : [...inheritedArgs, SECURITY_CENTER_WINDOW_ARG];
+
+          let popup: BrowserWindow;
+          this.creatingWindowDepth++;
+          try {
+            popup = this.createWindow({
+              ...options,
+              ...(!hasExplicitSize ? { width: 1024, height: 720 } : {}),
+              minWidth: 360,
+              minHeight: 360,
+              autoHideMenuBar: true,
+              show: true,
+              ...(this.options.icon ? { icon: this.options.icon } : {}),
+              webPreferences: {
+                ...inheritedWebPreferences,
+                nodeIntegration: false,
+                contextIsolation: true,
+                partition: KAKAO_PARTITION,
+                additionalArguments,
+              },
+            });
+          } finally {
+            this.creatingWindowDepth--;
+          }
+
+          this.registerWindow(popup);
+          if (!popup.isDestroyed()) {
+            popup.show();
+            popup.focus();
+            popup.moveTop?.();
+          }
+          return popup.webContents;
         },
       };
-    });
-
-    win.webContents.on("did-create-window", (popup) => {
-      this.registerWindow(popup);
-      if (!popup.isDestroyed()) {
-        if (!popup.isVisible()) popup.show();
-        popup.focus();
-      }
     });
 
     win.on("closed", () => {

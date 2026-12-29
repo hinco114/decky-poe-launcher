@@ -55,7 +55,6 @@ interface MockWindow {
     id: number;
     mainFrame: object;
     isDestroyed: () => boolean;
-    getWebPreferences: () => Record<string, unknown>;
     setWindowOpenHandler: ReturnType<typeof vi.fn>;
     on: ReturnType<typeof vi.fn>;
     emit: (event: string, ...args: unknown[]) => void;
@@ -75,10 +74,7 @@ interface MockWindow {
   emit: (event: string, ...args: unknown[]) => void;
 }
 
-function createMockWindow(
-  id: number,
-  webPrefs: Record<string, unknown> = {},
-): MockWindow {
+function createMockWindow(id: number): MockWindow {
   const windowListeners = new Map<string, Array<(...args: unknown[]) => void>>();
   const wcListeners = new Map<string, Array<(...args: unknown[]) => void>>();
 
@@ -94,7 +90,6 @@ function createMockWindow(
       id: id + 100,
       mainFrame: {},
       isDestroyed: () => win.destroyed,
-      getWebPreferences: () => webPrefs,
       setWindowOpenHandler: vi.fn((handler: OpenHandler) => {
         win.openHandler = handler;
       }),
@@ -233,7 +228,7 @@ describe("KakaoSecurityCenterWindowManager", () => {
       onWindowClosed,
       createWindow: (opts) => {
         createdOptions.push(opts);
-        const win = createMockWindow(10, (opts.webPreferences ?? {}) as Record<string, unknown>);
+        const win = createMockWindow(10);
         created = win;
         win.loadURL.mockRejectedValueOnce(
           Object.assign(new Error("aborted"), { code: "ERR_ABORTED" }),
@@ -310,10 +305,31 @@ describe("KakaoSecurityCenterWindowManager", () => {
     expect(createWindow).toHaveBeenCalledOnce();
   });
 
-  it("handles popups securely, claims fallback windows, and rejects automation popups", () => {
+  it("creates popups synchronously via createWindow handler, preserves opener options, and rejects external windows", () => {
     const rootWin = createMockWindow(30);
+    const createdPopups: MockWindow[] = [];
+    const createdOptions: BrowserWindowConstructorOptions[] = [];
+    let nextId = 31;
+    let throwNextCreate = false;
+
     const manager = new KakaoSecurityCenterWindowManager({
-      createWindow: () => rootWin as unknown as BrowserWindow,
+      icon: "/tmp/icon.ico",
+      createWindow: (opts) => {
+        if (createdOptions.length === 0) {
+          createdOptions.push(opts);
+          return rootWin as unknown as BrowserWindow;
+        }
+        if (throwNextCreate) {
+          throwNextCreate = false;
+          throw new Error("popup creation failed");
+        }
+        createdOptions.push(opts);
+        const popup = createMockWindow(nextId++);
+        createdPopups.push(popup);
+        // Simulate Electron 40 browser-window-created without getWebPreferences().
+        expect(manager.claimCreatedWindow(popup as unknown as BrowserWindow)).toBe(true);
+        return popup as unknown as BrowserWindow;
+      },
     });
     manager.open();
 
@@ -327,91 +343,175 @@ describe("KakaoSecurityCenterWindowManager", () => {
       rootWin.openHandler?.({ url: "ftp://example.com", features: "" } as HandlerDetails),
     ).toEqual({ action: "deny" });
 
-    const defaultSized = rootWin.openHandler?.({
+    // Explicit size popup (e.g. KakaoTalk certification popup) preserves opener options and clears preload.
+    const certPopupResponse = rootWin.openHandler?.({
+      url: "https://identification.kakaogames.com/cert/kakao/init?foo=1",
+      features: "width=440,height=650",
+    } as HandlerDetails);
+    expect(certPopupResponse).toMatchObject({
+      action: "allow",
+      createWindow: expect.any(Function),
+    });
+
+    const openerMarker = { openerWindowId: 30 };
+    const certOptions = {
+      width: 440,
+      height: 650,
+      minWidth: 640,
+      minHeight: 480,
+      openerToken: openerMarker,
+      webPreferences: {
+        openerId: 130,
+        preload: "/app/dist-electron/kakao/preload.js",
+        additionalArguments: ["--custom"],
+      },
+    } as unknown as BrowserWindowConstructorOptions;
+
+    if (certPopupResponse?.action !== "allow" || !certPopupResponse.createWindow) {
+      throw new Error("Expected allow response with createWindow handler");
+    }
+    const certWebContents = certPopupResponse.createWindow(certOptions);
+    const certPopup = createdPopups[0];
+    expect(certWebContents).toBe(certPopup.webContents);
+    expect(createdOptions[1]).toMatchObject({
+      width: 440,
+      height: 650,
+      minWidth: 360,
+      minHeight: 360,
+      autoHideMenuBar: true,
+      show: true,
+      icon: "/tmp/icon.ico",
+      openerToken: openerMarker,
+      webPreferences: {
+        openerId: 130,
+        nodeIntegration: false,
+        contextIsolation: true,
+        partition: KAKAO_PARTITION,
+        additionalArguments: ["--custom", SECURITY_CENTER_WINDOW_ARG],
+      },
+    });
+    expect(createdOptions[1].webPreferences?.preload).toBeUndefined();
+    expect(certPopup.show).toHaveBeenCalledOnce();
+    expect(certPopup.focus).toHaveBeenCalledOnce();
+    expect(certPopup.moveTop).toHaveBeenCalledOnce();
+    expect(manager.owns(certPopup as unknown as BrowserWindow)).toBe(true);
+    expect(manager.ownsId(certPopup.id)).toBe(true);
+
+    // Popups without explicit size use default 1024x720 dimensions.
+    const defaultSizedResponse = rootWin.openHandler?.({
       url: "https://security-center.kakaogames.com/verify",
       features: "",
     } as HandlerDetails);
-    expect(defaultSized).toMatchObject({
-      action: "allow",
-      overrideBrowserWindowOptions: {
-        width: 1024,
-        height: 720,
-        show: true,
-        autoHideMenuBar: true,
-        webPreferences: {
-          nodeIntegration: false,
-          contextIsolation: true,
-          partition: KAKAO_PARTITION,
-          additionalArguments: [SECURITY_CENTER_WINDOW_ARG],
-        },
-      },
+    if (defaultSizedResponse?.action !== "allow" || !defaultSizedResponse.createWindow) {
+      throw new Error("Expected allow response with createWindow handler");
+    }
+    defaultSizedResponse.createWindow({
+      webPreferences: { additionalArguments: [SECURITY_CENTER_WINDOW_ARG] },
     });
-    if (defaultSized?.action === "allow") {
-      expect(defaultSized.overrideBrowserWindowOptions?.webPreferences?.preload).toBeUndefined();
-    }
+    expect(createdOptions[2]).toMatchObject({
+      width: 1024,
+      height: 720,
+      minWidth: 360,
+      minHeight: 360,
+    });
+    expect(createdOptions[2].webPreferences?.additionalArguments).toEqual([
+      SECURITY_CENTER_WINDOW_ARG,
+    ]);
 
-    const explicitSized = rootWin.openHandler?.({
-      url: "",
-      features: "width=500,height=650",
-    } as HandlerDetails);
-    expect(explicitSized?.action).toBe("allow");
-    if (explicitSized?.action === "allow") {
-      expect(explicitSized.overrideBrowserWindowOptions?.width).toBeUndefined();
-      expect(explicitSized.overrideBrowserWindowOptions?.height).toBeUndefined();
-    }
-
-    const aboutBlankPopup = rootWin.openHandler?.({
+    const aboutBlankPopupResponse = rootWin.openHandler?.({
       url: "about:blank",
       features: "",
     } as HandlerDetails);
-    expect(aboutBlankPopup?.action).toBe("allow");
-
-    // Automation popup with kakao preload must never be claimed even while popup tokens exist.
-    const automationPopup = createMockWindow(31, {
-      partition: KAKAO_PARTITION,
-      preload: "/app/dist-electron/kakao/preload.js",
+    if (aboutBlankPopupResponse?.action !== "allow" || !aboutBlankPopupResponse.createWindow) {
+      throw new Error("Expected allow response with createWindow handler");
+    }
+    aboutBlankPopupResponse.createWindow({});
+    expect(createdOptions[3]).toMatchObject({
+      width: 1024,
+      height: 720,
+      minWidth: 360,
+      minHeight: 360,
     });
-    expect(manager.claimCreatedWindow(automationPopup as unknown as BrowserWindow)).toBe(false);
 
-    // Marker-based claim.
-    const markedPopup = createMockWindow(32, {
-      partition: KAKAO_PARTITION,
-      additionalArguments: [SECURITY_CENTER_WINDOW_ARG],
+    const emptyUrlPopupResponse = rootWin.openHandler?.({
+      url: "",
+      features: "",
+    } as HandlerDetails);
+    if (emptyUrlPopupResponse?.action !== "allow" || !emptyUrlPopupResponse.createWindow) {
+      throw new Error("Expected allow response with createWindow handler");
+    }
+    emptyUrlPopupResponse.createWindow({});
+    expect(createdOptions[4]).toMatchObject({
+      width: 1024,
+      height: 720,
+      minWidth: 360,
+      minHeight: 360,
     });
-    expect(manager.claimCreatedWindow(markedPopup as unknown as BrowserWindow)).toBe(true);
-    expect(manager.owns(markedPopup as unknown as BrowserWindow)).toBe(true);
-    expect(manager.ownsId(32)).toBe(true);
 
-    // Fallback claim without additionalArguments while pendingPopupTokens is non-empty.
-    const fallbackPopup = createMockWindow(33, {
-      partition: KAKAO_PARTITION,
-    });
-    expect(manager.claimCreatedWindow(fallbackPopup as unknown as BrowserWindow)).toBe(true);
-    expect(manager.ownsId(33)).toBe(true);
-
-    // Nested popup attached through did-create-window gets recursive handler & focus.
-    const nestedPopup = createMockWindow(34, {
-      partition: KAKAO_PARTITION,
-      additionalArguments: [SECURITY_CENTER_WINDOW_ARG],
-    });
-    markedPopup.webContents.emit("did-create-window", nestedPopup);
+    // Nested popup opened from a popup also uses createWindow and gets claimed, shown, and wired.
+    const nestedResponse = certPopup.openHandler?.({
+      url: "https://identification.kakaogames.com/cert/kakao/step2",
+      features: "width=400,height=500",
+    } as HandlerDetails);
+    if (nestedResponse?.action !== "allow" || !nestedResponse.createWindow) {
+      throw new Error("Expected nested allow response with createWindow handler");
+    }
+    const nestedWebContents = nestedResponse.createWindow({ width: 400, height: 500 });
+    const nestedPopup = createdPopups[4];
+    expect(nestedWebContents).toBe(nestedPopup.webContents);
     expect(manager.owns(nestedPopup as unknown as BrowserWindow)).toBe(true);
     expect(nestedPopup.show).toHaveBeenCalledOnce();
     expect(nestedPopup.focus).toHaveBeenCalledOnce();
+    expect(nestedPopup.moveTop).toHaveBeenCalledOnce();
     expect(nestedPopup.webContents.setWindowOpenHandler).toHaveBeenCalledOnce();
+
+    // External automation window outside createWindow depth is never claimed.
+    const automationPopup = createMockWindow(99);
+    expect(manager.claimCreatedWindow(automationPopup as unknown as BrowserWindow)).toBe(false);
+    expect(manager.owns(automationPopup as unknown as BrowserWindow)).toBe(false);
+
+    // Depth counter recovers cleanly even when popup creation throws.
+    throwNextCreate = true;
+    const throwingResponse = rootWin.openHandler?.({
+      url: "https://security-center.kakaogames.com/fail",
+      features: "",
+    } as HandlerDetails);
+    if (throwingResponse?.action !== "allow" || !throwingResponse.createWindow) {
+      throw new Error("Expected allow response with createWindow handler");
+    }
+    const throwingCreateWindow = throwingResponse.createWindow;
+    expect(() => throwingCreateWindow({})).toThrow("popup creation failed");
+    const afterThrowExternal = createMockWindow(100);
+    expect(manager.claimCreatedWindow(afterThrowExternal as unknown as BrowserWindow)).toBe(false);
   });
 
   it("closes root and all popups on closeAll even when one close throws", () => {
     const rootWin = createMockWindow(40);
-    const popup = createMockWindow(41, {
-      partition: KAKAO_PARTITION,
-      additionalArguments: [SECURITY_CENTER_WINDOW_ARG],
-    });
+    const popup = createMockWindow(41);
+    const nestedPopup = createMockWindow(42);
+    const queue = [rootWin, popup, nestedPopup];
     const manager = new KakaoSecurityCenterWindowManager({
-      createWindow: () => rootWin as unknown as BrowserWindow,
+      createWindow: () => queue.shift() as unknown as BrowserWindow,
     });
     manager.open();
-    rootWin.webContents.emit("did-create-window", popup);
+
+    const firstResp = rootWin.openHandler?.({
+      url: "https://security-center.kakaogames.com/popup",
+      features: "",
+    } as HandlerDetails);
+    if (firstResp?.action !== "allow" || !firstResp.createWindow) {
+      throw new Error("Expected allow response with createWindow handler");
+    }
+    firstResp.createWindow({});
+
+    const nestedResp = popup.openHandler?.({
+      url: "https://security-center.kakaogames.com/nested",
+      features: "",
+    } as HandlerDetails);
+    if (nestedResp?.action !== "allow" || !nestedResp.createWindow) {
+      throw new Error("Expected allow response with createWindow handler");
+    }
+    nestedResp.createWindow({});
 
     rootWin.close.mockImplementationOnce(() => {
       throw new Error("already closing");
@@ -420,23 +520,29 @@ describe("KakaoSecurityCenterWindowManager", () => {
     manager.closeAll();
     expect(rootWin.close).toHaveBeenCalledOnce();
     expect(popup.close).toHaveBeenCalledOnce();
+    expect(nestedPopup.close).toHaveBeenCalledOnce();
     expect(manager.getWindow()).toBeNull();
   });
 
   it("finds live windows by webContents id and routes starter protocol window.open calls to callback", () => {
     const rootWin = createMockWindow(50);
-    const popup = createMockWindow(51, {
-      partition: KAKAO_PARTITION,
-      additionalArguments: [SECURITY_CENTER_WINDOW_ARG],
-    });
+    const popup = createMockWindow(51);
+    const queue = [rootWin, popup];
     const onStarterProtocol = vi.fn();
     const manager = new KakaoSecurityCenterWindowManager({
-      createWindow: () => rootWin as unknown as BrowserWindow,
+      createWindow: () => queue.shift() as unknown as BrowserWindow,
       onStarterProtocol,
     });
 
     manager.open();
-    rootWin.webContents.emit("did-create-window", popup);
+    const popupResp = rootWin.openHandler?.({
+      url: "https://security-center.kakaogames.com/pc/register",
+      features: "",
+    } as HandlerDetails);
+    if (popupResp?.action !== "allow" || !popupResp.createWindow) {
+      throw new Error("Expected allow response with createWindow handler");
+    }
+    popupResp.createWindow({});
 
     expect(manager.findByWebContentsId(rootWin.webContents.id)).toBe(rootWin);
     expect(manager.findByWebContentsId(popup.webContents.id)).toBe(popup);
