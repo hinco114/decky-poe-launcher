@@ -11,6 +11,8 @@ export const KAKAO_POE_INSPECTION_URL =
   "https://pathofexile.kakaogames.com/inspection";
 export const KAKAO_SERVICE_INSPECTION_URL =
   "https://service.kakaogames.com/inspection?game=all";
+export const KAKAO_SECURITY_CENTER_URL =
+  "https://security-center.kakaogames.com/";
 
 const KAKAO_GAME_START_PATHS = {
   POE1: "#autoStart",

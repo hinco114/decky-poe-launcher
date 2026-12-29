@@ -83,6 +83,10 @@ import {
   type AutomationDumpArchiveResult,
 } from "./kakao/automation-page-dump";
 import { currentDocument, KakaoNavigation, kakaoStartBusy } from "./kakao/navigation";
+import {
+  KakaoSecurityCenterWindowManager,
+  registerKakaoSecurityCenterIpc,
+} from "./kakao/security-center-window";
 import { initKakaoSession, KAKAO_PARTITION } from "./kakao/session";
 import { shouldHideReleasedAutomationWindow } from "./kakao/visibility-policy";
 import { trayManager } from "./managers/TrayManager";
@@ -243,6 +247,10 @@ let validationTimeout: NodeJS.Timeout | null = null;
 const VALIDATION_TIMEOUT_MS = 10000; // 10s
 let logoutPending = false;
 const navigation = new KakaoNavigation();
+const securityCenterWindow = new KakaoSecurityCenterWindowManager({
+  icon: path.join(process.env.VITE_PUBLIC as string, "icon.ico"),
+  onWindowClosed: () => gameUi.onBlockerCleared(),
+});
 
 // [New] Safety Cleanup for Automation Tracking
 app.on("web-contents-created", (_, wc) => {
@@ -1360,6 +1368,7 @@ ipcMain.handle("session:logout", async () => {
     }
     gameWindow = null;
     context.gameWindow = null;
+    securityCenterWindow.closeAll();
 
     // 3. Clear Storage (Specified Partition)
     const kakaoSession = session.fromPartition(PARTITIONS.KAKAO);
@@ -1678,6 +1687,13 @@ ipcMain.on(
   },
 );
 
+registerKakaoSecurityCenterIpc({
+  getMainWindow: () => mainWindow,
+  canOpen: () =>
+    !!appContext && !isQuitting && !logoutPending && !kakaoStartBusy(),
+  manager: securityCenterWindow,
+});
+
 function validationSender(event: Electron.IpcMainEvent) {
   return validationModeActive && !kakaoStartBusy() && currentDocument(event) &&
     navigation.accountPage(event.sender.id, "ACCOUNT_VALIDATION");
@@ -1807,7 +1823,7 @@ function hideAutomationWindow(window: BrowserWindow, reason: string) {
   const isDebugWindow =
     context.debugWindow && context.debugWindow.id === window.id;
 
-  if (isMainWindow || isDebugWindow) return;
+  if (isMainWindow || isDebugWindow || securityCenterWindow.owns(window)) return;
 
   if (forcedVisibleWindows.delete(window.id)) {
     logger.log(
@@ -2028,6 +2044,8 @@ const context: AppContext = {
   serviceManager: serviceManager as IServiceManager,
   getNavigationTrigger,
   isForcedVisible: (windowId: number) => forcedVisibleWindows.has(windowId),
+  isSecurityCenterWindow: (windowId: number) =>
+    securityCenterWindow.ownsId(windowId),
   hideAutomationWindow,
   releaseLaunchWindows: (game) => {
     const count = releaseHiddenLaunchWindows(
@@ -2472,7 +2490,7 @@ function buildMainWindow(restored: boolean) {
 
     // 2. Manage other subordinate windows visibility
     BrowserWindow.getAllWindows().forEach((win) => {
-      if (win === mainWindow || win === debugWindow) return;
+      if (win === mainWindow || win === debugWindow || securityCenterWindow.owns(win)) return;
       if (win.isDestroyed()) return;
 
       if (visible) {
@@ -3166,6 +3184,10 @@ interface ExtendedWebContents extends Electron.WebContents {
 
 // Global Listener for New Windows (Popups)
 app.on("browser-window-created", (_, window) => {
+  if (securityCenterWindow.claimCreatedWindow(window)) {
+    return;
+  }
+
   // 1. Enable recursive popup handling with Partition Inheritance
   // Cast to access internal getWebPreferences() method
   const webContents = window.webContents as unknown as ExtendedWebContents;

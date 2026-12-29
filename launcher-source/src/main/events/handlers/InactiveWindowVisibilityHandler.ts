@@ -32,6 +32,9 @@ export const InactiveWindowVisibilityHandler: EventHandler<ConfigChangeEvent> =
         // Skip Debug Window (Handled by DevToolsVisibilityHandler or separate logic if needed)
         if (context.debugWindow && win.id === context.debugWindow.id) return;
 
+        // Skip user-opened Kakao Security Center windows and their popups
+        if (context.isSecurityCenterWindow?.(win.id)) return;
+
         // But usually, debug window is also "inactive" context, so we might want to show it.
         // For now, let's treat all non-main windows as target.
 

@@ -393,6 +393,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.send("account:trigger-validation", serviceId),
   showLoginWindow: (serviceId: AppConfig["serviceChannel"]) =>
     ipcRenderer.send("account:show-login-window", serviceId),
+  openKakaoSecurityCenter: (): Promise<boolean> =>
+    ipcRenderer.invoke("account:open-security-center"),
   onAccountUpdate: (callback: (data: AccountUpdateData) => void) => {
     const handler = (_event: IpcRendererEvent, data: AccountUpdateData) =>
       callback(data);

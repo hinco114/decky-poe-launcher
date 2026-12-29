@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  KAKAO_SECURITY_CENTER_URL,
   getKakaoGameStartUrlCandidates,
   getKakaoPrimaryBaseUrl,
   isKakaoGamesAgreementUrl,
@@ -66,6 +67,12 @@ describe("kakao service URL policy", () => {
       isKakaoSecurityCenterUrl(
         new URL("https://security-center.kakaogames.com/x"),
       ),
+    ).toBe(true);
+    expect(KAKAO_SECURITY_CENTER_URL).toBe(
+      "https://security-center.kakaogames.com/",
+    );
+    expect(
+      isKakaoSecurityCenterUrl(new URL(KAKAO_SECURITY_CENTER_URL)),
     ).toBe(true);
     expect(isKakaoMemberUrl(new URL("https://member.kakaogames.com"))).toBe(
       true,

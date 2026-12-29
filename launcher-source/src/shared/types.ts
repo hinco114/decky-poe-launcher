@@ -620,6 +620,7 @@ export interface ElectronAPI {
   // [Account ID & Validation]
   triggerAccountValidation: (serviceId: AppConfig["serviceChannel"]) => void;
   showLoginWindow: (serviceId: AppConfig["serviceChannel"]) => void;
+  openKakaoSecurityCenter: () => Promise<boolean>;
   onAccountUpdate: (callback: (data: AccountUpdateData) => void) => () => void;
 
   // [UAC Migration]

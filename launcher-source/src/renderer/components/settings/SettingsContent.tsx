@@ -57,6 +57,7 @@ interface Props {
 const SettingItemRenderer: React.FC<{
   item: SettingItem;
   frameGeneration?: FrameGenerationControl;
+  forceDisabled?: boolean;
   initialValue: SettingValue | undefined;
   config: Record<string, SettingValue>; // Pass config for dependsOn check
   onRestartRequired: () => void;
@@ -71,6 +72,7 @@ const SettingItemRenderer: React.FC<{
 }> = ({
   item,
   frameGeneration,
+  forceDisabled,
   initialValue,
   config,
   onRestartRequired,
@@ -401,7 +403,7 @@ const SettingItemRenderer: React.FC<{
   };
 
   const handleActionClick = async (_actionId: string) => {
-    if (isProcessing) return;
+    if (isProcessing || disabled || !!frameGeneration?.busy || !!forceDisabled) return;
 
     // Create full context (same as above, could be memoized)
     const fullContext: SettingChangeContext = {
@@ -462,7 +464,7 @@ const SettingItemRenderer: React.FC<{
   };
 
   const currentVal = val;
-  const isDisabled = disabled || isProcessing || !!frameGeneration?.busy;
+  const isDisabled = disabled || isProcessing || !!frameGeneration?.busy || !!forceDisabled;
 
   // Render Control based on type
   const renderControl = () => {
@@ -805,6 +807,9 @@ export const SettingsContent: React.FC<Props> = ({
                     item={item}
                     frameGeneration={
                       item.id === "frameGenerationMode" ? frameGeneration : undefined
+                    }
+                    forceDisabled={
+                      item.id === "kakaoSecurityCenter" && frameGeneration.busy
                     }
                     config={config}
                     initialValue={currentValue}

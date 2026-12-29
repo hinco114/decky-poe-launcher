@@ -445,6 +445,7 @@ export interface AppContext {
   getConfig: (key?: string) => unknown;
   getNavigationTrigger?: (webContentsId: number) => string | null;
   isForcedVisible?: (windowId: number) => boolean;
+  isSecurityCenterWindow?: (windowId: number) => boolean;
   hideAutomationWindow?: (window: BrowserWindow, reason: string) => void;
   disableValidationMode: () => void;
   getActiveAutomationWindow: () => BrowserWindow | null;

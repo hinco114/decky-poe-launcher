@@ -736,6 +736,29 @@ export const SETTINGS_CONFIG: SettingsCategory[] = [
               }
             },
           },
+          {
+            id: "kakaoSecurityCenter",
+            type: "button",
+            defaultValue: false,
+            label: "카카오 보안센터",
+            buttonText: "보안센터 열기",
+            variant: "default",
+            description:
+              "지정 PC 등록, 로그인 보안 설정 등을 관리할 수 있는 카카오게임즈 보안센터를 런처 내부 창으로 엽니다.",
+            icon: "security",
+            onClickListener: async ({ showToast }) => {
+              if (!window.electronAPI) return;
+              const opened = await window.electronAPI.openKakaoSecurityCenter();
+              if (opened) {
+                showToast("카카오 보안센터 창을 열었습니다.");
+              } else {
+                showToast(
+                  "진행 중인 인증이나 로그아웃이 끝난 뒤 다시 시도해 주세요.",
+                  "warning",
+                );
+              }
+            },
+          },
         ],
       },
       {
