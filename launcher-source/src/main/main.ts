@@ -64,6 +64,7 @@ import { isGameSetupActive, runGameSetupInstaller, withInstallPathChange } from 
 import { releaseIdleHeap } from "./game/idle-heap";
 import { markAccount, trackLoginLoads } from "./game/kakao-login";
 import {
+  handleManualSecurityCenterPCRequest,
   isKakaoStarterUrl,
   launchKakaoGameDirect,
   preparePCVerification,
@@ -250,6 +251,13 @@ const navigation = new KakaoNavigation();
 const securityCenterWindow = new KakaoSecurityCenterWindowManager({
   icon: path.join(process.env.VITE_PUBLIC as string, "icon.ico"),
   onWindowClosed: () => gameUi.onBlockerCleared(),
+  onStarterProtocol: isWineEnvironment()
+    ? (win, url) => {
+        if (!win.isDestroyed()) {
+          acceptKakaoStarter(win.webContents.id, url);
+        }
+      }
+    : undefined,
 });
 
 // [New] Safety Cleanup for Automation Tracking
@@ -397,14 +405,31 @@ if (isWineEnvironment()) {
 // 자동화가 "지연 발생"으로 멈춘다. 모든 창(게임 창, 로그인 팝업 포함)에서
 // 스타터 프로토콜을 가로채 게임 실행 파일을 토큰과 함께 직접 실행한다.
 function acceptKakaoStarter(id: number, url: string) {
-  if (!appContext || !navigation.owner(id)) return;
-  const frame = webContents.fromId(id)?.mainFrame;
-  void launchKakaoGameDirect(appContext, url, () => {
-    const sender = webContents.fromId(id);
-    return sender && !sender.isDestroyed() && navigation.page(id)
-      ? sender.getURL() : "";
-  }, frame).catch((error) => {
-    logger.error("[KakaoDirectLaunch] Game launch preparation failed.", safeLaunchError(error));
+  if (!appContext) return;
+  if (navigation.owner(id)) {
+    const frame = webContents.fromId(id)?.mainFrame;
+    void launchKakaoGameDirect(appContext, url, () => {
+      const sender = webContents.fromId(id);
+      return sender && !sender.isDestroyed() && navigation.page(id)
+        ? sender.getURL() : "";
+    }, frame).catch((error) => {
+      logger.error("[KakaoDirectLaunch] Game launch preparation failed.", safeLaunchError(error));
+    });
+    return;
+  }
+
+  const securityWin = securityCenterWindow.findByWebContentsId(id);
+  if (!securityWin) return;
+  void handleManualSecurityCenterPCRequest({
+    url,
+    parentWindow: securityWin,
+    source: () => {
+      const sender = webContents.fromId(id);
+      return sender && !sender.isDestroyed() && securityCenterWindow.owns(securityWin)
+        ? sender.getURL() : "";
+    },
+  }).catch((error) => {
+    logger.error("[DesignatedPC] Security center PC request failed.", safeLaunchError(error));
   });
 }
 

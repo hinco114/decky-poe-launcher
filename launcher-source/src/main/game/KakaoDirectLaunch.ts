@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { dialog } from "electron";
+import { dialog, type BrowserWindow } from "electron";
 
 import { helperExitRecorder } from "./bug-report";
 import { failed, scope } from "./failure-report";
@@ -92,13 +92,22 @@ const finishAutomation = (context: AppContext): void => {
 
 // Protocol handlers fire and forget. A dismissed/destroyed dialog must not
 // turn a handled launch failure into another unhandled promise rejection.
-async function notify(options: Electron.MessageBoxOptions) {
+async function showMessage(
+  parentWindow: BrowserWindow | null | undefined,
+  options: Electron.MessageBoxOptions,
+) {
   try {
-    return await dialog.showMessageBox(options);
+    return parentWindow && !parentWindow.isDestroyed()
+      ? await dialog.showMessageBox(parentWindow, options)
+      : await dialog.showMessageBox(options);
   } catch {
     logger.warn("[KakaoDirectLaunch] Could not display launch message.");
     return undefined;
   }
+}
+
+async function notify(options: Electron.MessageBoxOptions) {
+  return showMessage(undefined, options);
 }
 
 function invalidHandoff(context: AppContext, attempt: KakaoAttempt, reason: string) {
@@ -146,6 +155,129 @@ const pcApproval = new WeakMap<KakaoAttempt, { frame: WeakRef<object>; page: str
 const verifiedStarter = async () =>
   createHash("sha256").update(await fs.promises.readFile(pcStarter)).digest("hex") === pcStarterHash;
 
+const isOfficialStarterVerified = async (): Promise<boolean> => {
+  try {
+    return await verifiedStarter();
+  } catch {
+    return false;
+  }
+};
+
+async function spawnOfficialPCStarter(url: string): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(pcStarter, [url], {
+      cwd: path.win32.dirname(pcStarter),
+      stdio: "ignore",
+    });
+    child.once("error", reject);
+    child.once("spawn", () => {
+      child.unref();
+      resolve();
+    });
+  });
+}
+
+const MANUAL_PC_COOLDOWN_MS = 1500;
+let manualPCBusy = false;
+let manualPCAction: "확인" | "등록" | undefined;
+let manualPCFinished = -Infinity;
+
+export function resetManualSecurityCenterPCStateForTests() {
+  manualPCBusy = false;
+  manualPCAction = undefined;
+  manualPCFinished = -Infinity;
+}
+
+export interface ManualSecurityCenterPCRequestOptions {
+  url: string;
+  source: () => string;
+  parentWindow?: BrowserWindow | null;
+}
+
+export async function handleManualSecurityCenterPCRequest({
+  url,
+  source,
+  parentWindow,
+}: ManualSecurityCenterPCRequestOptions): Promise<boolean> {
+  const page = source();
+  if (!trustedPCRequest(page, url)) return false;
+
+  const action: "확인" | "등록" = /^kakaogamesstarter:\/\/pcverifyv2(?:\||%7c|$)/i.test(url)
+    ? "확인"
+    : "등록";
+
+  if (
+    manualPCBusy ||
+    (action === manualPCAction &&
+      performance.now() - manualPCFinished < MANUAL_PC_COOLDOWN_MS)
+  ) {
+    return false;
+  }
+  manualPCBusy = true;
+  manualPCAction = action;
+
+  const stillValid = () =>
+    (!parentWindow || !parentWindow.isDestroyed()) && source() === page;
+
+  const showStarterUnavailable = () =>
+    showMessage(parentWindow, {
+      type: "info",
+      title: "카카오 지정 PC " + action,
+      message: "공식 카카오게임즈 스타터를 확인하지 못했습니다.",
+      detail:
+        "지정 PC " +
+        action +
+        "을 진행하려면 공식 카카오게임즈 스타터가 설치되어 있어야 합니다. 인터넷 연결을 확인하고 런처를 완전히 종료한 뒤 다시 실행해 주세요.",
+    });
+
+  try {
+    if (!(await isOfficialStarterVerified())) {
+      if (stillValid()) await showStarterUnavailable();
+      return false;
+    }
+    if (!stillValid()) return false;
+
+    const confirm = await showMessage(parentWindow, {
+      type: "question",
+      title: "카카오 지정 PC " + action,
+      message:
+        "공식 카카오게임즈 스타터로 지정 PC " + action + "을 진행할까요?",
+      detail:
+        "카카오게임즈에서 PC 정보를 수집할 수 있습니다. Proton 환경에서는 인증에 실패할 수 있습니다.",
+      buttons: ["취소", action + " 진행"],
+      defaultId: 0,
+      cancelId: 0,
+    });
+    if (confirm?.response !== 1 || !stillValid()) return false;
+
+    if (!(await isOfficialStarterVerified())) {
+      if (stillValid()) await showStarterUnavailable();
+      return false;
+    }
+    if (!stillValid()) return false;
+
+    try {
+      await spawnOfficialPCStarter(url);
+      logger.log("[DesignatedPC] Official starter started from security center");
+      return true;
+    } catch {
+      logger.warn("[DesignatedPC] Failed to start official starter from security center.");
+      if (stillValid()) {
+        await showMessage(parentWindow, {
+          type: "error",
+          title: "카카오 지정 PC " + action,
+          message: "공식 카카오게임즈 스타터를 실행하지 못했습니다.",
+          detail: "잠시 후 다시 시도하거나 런처를 다시 실행해 주세요.",
+        });
+      }
+      return false;
+    }
+  } finally {
+    manualPCBusy = false;
+    manualPCFinished = performance.now();
+  }
+}
+
 function confirmPC(attempt: KakaoAttempt) {
   return attempt.withPCDialog(signal => notify({
     signal,
@@ -192,11 +324,7 @@ async function requestOfficialPC(url: string, source: () => string, attempt: Kak
     // Consent may stay open while the official starter updates itself.
     if (!(await verifiedStarter())) return false;
     if (!current()) return true;
-    await new Promise<void>((resolve, reject) => {
-      const child = spawn(pcStarter, [url], { cwd: path.win32.dirname(pcStarter), stdio: "ignore" });
-      child.once("error", reject);
-      child.once("spawn", () => { child.unref(); resolve(); });
-    });
+    await spawnOfficialPCStarter(url);
     attempt.preparation.kakao?.pcStarted();
     logger.log("[DesignatedPC] Official starter started");
     return true;

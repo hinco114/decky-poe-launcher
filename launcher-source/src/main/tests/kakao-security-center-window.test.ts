@@ -27,6 +27,11 @@ vi.mock("electron", () => ({
   },
 }));
 
+vi.mock("../game/KakaoDirectLaunch", () => ({
+  isKakaoStarterUrl: (url: string) =>
+    /^(kakaogamesstarter|daumgamestarter):\/\//i.test(url),
+}));
+
 vi.mock("../utils/logger", () => ({
   logger: {
     log: vi.fn(),
@@ -416,6 +421,39 @@ describe("KakaoSecurityCenterWindowManager", () => {
     expect(rootWin.close).toHaveBeenCalledOnce();
     expect(popup.close).toHaveBeenCalledOnce();
     expect(manager.getWindow()).toBeNull();
+  });
+
+  it("finds live windows by webContents id and routes starter protocol window.open calls to callback", () => {
+    const rootWin = createMockWindow(50);
+    const popup = createMockWindow(51, {
+      partition: KAKAO_PARTITION,
+      additionalArguments: [SECURITY_CENTER_WINDOW_ARG],
+    });
+    const onStarterProtocol = vi.fn();
+    const manager = new KakaoSecurityCenterWindowManager({
+      createWindow: () => rootWin as unknown as BrowserWindow,
+      onStarterProtocol,
+    });
+
+    manager.open();
+    rootWin.webContents.emit("did-create-window", popup);
+
+    expect(manager.findByWebContentsId(rootWin.webContents.id)).toBe(rootWin);
+    expect(manager.findByWebContentsId(popup.webContents.id)).toBe(popup);
+    expect(manager.findByWebContentsId(9999)).toBeNull();
+
+    const starterUrl = "KakaogamesStarter://pcregisterV2|live|PC|token|0";
+    expect(
+      rootWin.openHandler?.({ url: starterUrl, features: "" } as HandlerDetails),
+    ).toEqual({ action: "deny" });
+    expect(
+      popup.openHandler?.({ url: starterUrl, features: "" } as HandlerDetails),
+    ).toEqual({ action: "deny" });
+    expect(onStarterProtocol).toHaveBeenNthCalledWith(1, rootWin, starterUrl);
+    expect(onStarterProtocol).toHaveBeenNthCalledWith(2, popup, starterUrl);
+
+    popup.destroyed = true;
+    expect(manager.findByWebContentsId(popup.webContents.id)).toBeNull();
   });
 
   it("prevents InactiveWindowVisibilityHandler from hiding security center windows", async () => {

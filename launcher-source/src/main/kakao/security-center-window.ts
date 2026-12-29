@@ -9,6 +9,7 @@ import {
 import { currentDocument } from "./navigation";
 import { KAKAO_PARTITION } from "./session";
 import { KAKAO_SECURITY_CENTER_URL } from "../../shared/kakao-url-policy";
+import { isKakaoStarterUrl } from "../game/KakaoDirectLaunch";
 import { safeLaunchError } from "../game/launch-preparation";
 import { logger } from "../utils/logger";
 
@@ -24,6 +25,7 @@ export interface KakaoSecurityCenterWindowManagerOptions {
   icon?: string;
   createWindow?: (options: BrowserWindowConstructorOptions) => BrowserWindow;
   onWindowClosed?: () => void;
+  onStarterProtocol?: (win: BrowserWindow, url: string) => void;
 }
 
 export function isAllowedSecurityCenterPopupUrl(rawUrl: string): boolean {
@@ -148,6 +150,19 @@ export class KakaoSecurityCenterWindowManager {
     return false;
   }
 
+  findByWebContentsId(webContentsId: number): BrowserWindow | null {
+    for (const win of this.windows) {
+      if (
+        !win.isDestroyed() &&
+        !win.webContents.isDestroyed() &&
+        win.webContents.id === webContentsId
+      ) {
+        return win;
+      }
+    }
+    return null;
+  }
+
   getWindow(): BrowserWindow | null {
     return this.rootWindow && !this.rootWindow.isDestroyed()
       ? this.rootWindow
@@ -175,6 +190,11 @@ export class KakaoSecurityCenterWindowManager {
     this.windows.add(win);
 
     win.webContents.setWindowOpenHandler((details) => {
+      if (isKakaoStarterUrl(details.url)) {
+        this.options.onStarterProtocol?.(win, details.url);
+        return { action: "deny" };
+      }
+
       if (!isAllowedSecurityCenterPopupUrl(details.url)) {
         return { action: "deny" };
       }
