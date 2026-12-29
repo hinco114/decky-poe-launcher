@@ -6,8 +6,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   handleManualSecurityCenterPCRequest,
+  launchKakaoGameDirect,
   resetManualSecurityCenterPCStateForTests,
 } from "../game/KakaoDirectLaunch";
+import { watchKakao } from "../game/poe1-navigation";
 
 import type { BrowserWindow } from "electron";
 
@@ -15,12 +17,16 @@ const mocks = vi.hoisted(() => ({
   spawn: vi.fn(),
   readFile: vi.fn(),
   dialog: vi.fn(),
+  ensureComputerHardwareId: vi.fn(),
   log: vi.fn(),
   warn: vi.fn(),
   error: vi.fn(),
   starterHash: "",
 }));
 
+vi.mock("../game/computer-hardware-id", () => ({
+  ensureComputerHardwareId: mocks.ensureComputerHardwareId,
+}));
 vi.mock("../events/EventBus", () => ({ eventBus: { emit: vi.fn() } }));
 vi.mock("../game/graphics-cache", () => ({
   graphicsCacheArgs: vi.fn(async () => []),
@@ -93,6 +99,7 @@ describe("handleManualSecurityCenterPCRequest", () => {
     resetManualSecurityCenterPCStateForTests();
     mocks.readFile.mockResolvedValue(Buffer.from("official-starter-fixture"));
     mocks.dialog.mockResolvedValue({ response: 1 });
+    mocks.ensureComputerHardwareId.mockResolvedValue({ status: "preserved" });
   });
 
   afterEach(() => {
@@ -144,6 +151,10 @@ describe("handleManualSecurityCenterPCRequest", () => {
           cancelId: 0,
         }),
       );
+      expect(mocks.ensureComputerHardwareId).toHaveBeenCalledOnce();
+      expect(mocks.ensureComputerHardwareId.mock.invocationCallOrder[0]).toBeLessThan(
+        mocks.spawn.mock.invocationCallOrder[0],
+      );
       expect(mocks.spawn).toHaveBeenCalledExactlyOnceWith(STARTER_EXE, [url], {
         cwd: path.win32.dirname(STARTER_EXE),
         stdio: "ignore",
@@ -172,6 +183,7 @@ describe("handleManualSecurityCenterPCRequest", () => {
 
     expect(result).toBe(false);
     expect(mocks.dialog).toHaveBeenCalledOnce();
+    expect(mocks.ensureComputerHardwareId).not.toHaveBeenCalled();
     expect(mocks.spawn).not.toHaveBeenCalled();
   });
 
@@ -233,6 +245,7 @@ describe("handleManualSecurityCenterPCRequest", () => {
 
       expect(rejected).toBe(false);
       expect(mocks.dialog).not.toHaveBeenCalled();
+      expect(mocks.ensureComputerHardwareId).not.toHaveBeenCalled();
       expect(mocks.spawn).not.toHaveBeenCalled();
 
       mockSpawnSuccess();
@@ -281,6 +294,7 @@ describe("handleManualSecurityCenterPCRequest", () => {
       parentWindow,
       expect.objectContaining({ type: "info", title: "카카오 지정 PC 등록" }),
     );
+    expect(mocks.ensureComputerHardwareId).not.toHaveBeenCalled();
     expect(mocks.spawn).not.toHaveBeenCalled();
   });
 
@@ -354,6 +368,43 @@ describe("handleManualSecurityCenterPCRequest", () => {
     expect(mocks.dialog).toHaveBeenLastCalledWith(
       parentWindow,
       expect.objectContaining({ type: "error", title: "카카오 지정 PC 등록" }),
+    );
+  });
+
+  it("still spawns starter even if ensureComputerHardwareId rejects", async () => {
+    const parentWindow = createParentWindow();
+    const url = `KakaogamesStarter://pcregisterV2|live|PC|${SECRET_TOKEN}|0`;
+    mocks.ensureComputerHardwareId.mockRejectedValueOnce(new Error("registry unavailable"));
+    mockSpawnSuccess();
+
+    const result = await handleManualSecurityCenterPCRequest({
+      url,
+      source: () => SECURITY_PAGE,
+      parentWindow,
+    });
+
+    expect(result).toBe(true);
+    expect(mocks.ensureComputerHardwareId).toHaveBeenCalledOnce();
+    expect(mocks.spawn).toHaveBeenCalledExactlyOnceWith(STARTER_EXE, [url], {
+      cwd: path.win32.dirname(STARTER_EXE),
+      stdio: "ignore",
+    });
+  });
+
+  it("calls ensureComputerHardwareId before spawning starter in game launch PC verification path", async () => {
+    watchKakao("POE2");
+    mockSpawnSuccess();
+    const url = `kakaogamesstarter://pcverifyV2%7Clive%7CPC%7C${SECRET_TOKEN}%7C0`;
+    const context = {
+      getConfig: () => ({ activeGame: "POE2", serviceChannel: "Kakao Games" }),
+    } as never;
+
+    await launchKakaoGameDirect(context, url, () => SECURITY_PAGE);
+
+    expect(mocks.ensureComputerHardwareId).toHaveBeenCalledOnce();
+    expect(mocks.spawn).toHaveBeenCalledOnce();
+    expect(mocks.ensureComputerHardwareId.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.spawn.mock.invocationCallOrder[0],
     );
   });
 

@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { dialog, type BrowserWindow } from "electron";
 
 import { helperExitRecorder } from "./bug-report";
+import { ensureComputerHardwareId } from "./computer-hardware-id";
 import { failed, scope } from "./failure-report";
 import { prepareFrameGeneration } from "./frame-generation";
 import { applyFsrLite, applyMakoRenderer, isGraphicsChangePending } from "./fsr-lite";
@@ -164,6 +165,7 @@ const isOfficialStarterVerified = async (): Promise<boolean> => {
 };
 
 async function spawnOfficialPCStarter(url: string): Promise<void> {
+  await ensureComputerHardwareId().catch(() => undefined);
   await new Promise<void>((resolve, reject) => {
     const child = spawn(pcStarter, [url], {
       cwd: path.win32.dirname(pcStarter),
